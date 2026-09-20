@@ -7,9 +7,16 @@ from typing import List, Dict, Any
 # Inicialização dos clientes AWS
 bedrock_client = boto3.client("bedrock-runtime", region_name="us-east-1")
 dynamodb = boto3.resource("dynamodb", region_name="us-east-1")
-table = dynamodb.Table("agent_memory")
+s3 = boto3.client("s3", region_name="us-east-1")
 
+table = dynamodb.Table("agent_memory")
+KB_BUCKET = "agent-kb-<AWS_ACCOUNT_ID>"
+KB_KEY = "knowledge_base.json"
 MODEL_ID = "amazon.nova-micro-v1:0"
+EMBEDDING_MODEL_ID = "amazon.titan-embed-text-v2:0"
+
+# Cache em memória para os documentos vetoriais dentro da execução quente da Lambda
+_CACHED_KB = None
 
 # --- DEFINIÇÃO DAS TOOLS ---
 TOOL_CONFIG = {
@@ -31,14 +38,34 @@ TOOL_CONFIG = {
                     }
                 }
             }
+        },
+        {
+            "toolSpec": {
+                "name": "search_knowledge_base",
+                "description": (
+                    "Pesquisa na base de conhecimento interna da empresa sobre políticas de trabalho remoto, "
+                    "reembolso de despesas, horários de atendimento, benefícios e suporte técnico."
+                ),
+                "inputSchema": {
+                    "json": {
+                        "type": "object",
+                        "properties": {
+                            "query": {
+                                "type": "string",
+                                "description": "A dúvida ou termo de busca semântica para pesquisar nos documentos."
+                            }
+                        },
+                        "required": ["query"]
+                    }
+                }
+            }
         }
     ]
 }
 
+# --- IMPLEMENTAÇÃO DA TOOL DE CLIMA ---
 def execute_get_weather(city: str) -> Dict[str, Any]:
-    """Consulta geolocalização e clima em tempo real via Open-Meteo (gratuito)"""
     try:
-        # 1. Obter latitude e longitude
         geo_url = f"https://geocoding-api.open-meteo.com/v1/search?name={urllib.parse.quote(city)}&count=1&language=pt&format=json"
         req = urllib.request.Request(geo_url, headers={"User-Agent": "AwsAgentPoc/1.0"})
         with urllib.request.urlopen(req, timeout=5) as response:
@@ -53,7 +80,6 @@ def execute_get_weather(city: str) -> Dict[str, Any]:
         city_name = location.get("name", city)
         country = location.get("country", "")
 
-        # 2. Obter clima atual
         weather_url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,relative_humidity_2m,weather_code&timezone=auto"
         req_w = urllib.request.Request(weather_url, headers={"User-Agent": "AwsAgentPoc/1.0"})
         with urllib.request.urlopen(req_w, timeout=5) as resp_w:
@@ -69,9 +95,65 @@ def execute_get_weather(city: str) -> Dict[str, Any]:
     except Exception as e:
         return {"error": f"Falha ao consultar clima: {str(e)}"}
 
+# --- IMPLEMENTAÇÃO DA TOOL DE RAG (S3 + TITAN EMBEDDINGS) ---
+def get_query_embedding(text: str) -> List[float]:
+    response = bedrock_client.invoke_model(
+        modelId=EMBEDDING_MODEL_ID,
+        contentType="application/json",
+        accept="application/json",
+        body=json.dumps({"inputText": text, "dimensions": 512, "normalize": True})
+    )
+    res_body = json.loads(response["body"].read().decode())
+    return res_body["embedding"]
+
+def load_kb_from_s3() -> List[Dict[str, Any]]:
+    global _CACHED_KB
+    if _CACHED_KB is not None:
+        return _CACHED_KB
+    try:
+        obj = s3.get_object(Bucket=KB_BUCKET, Key=KB_KEY)
+        data = json.loads(obj["Body"].read().decode("utf-8"))
+        _CACHED_KB = data
+        return data
+    except Exception as e:
+        print(f"Erro ao carregar KB do S3: {e}")
+        return []
+
+def execute_search_knowledge_base(query: str) -> Dict[str, Any]:
+    try:
+        kb_docs = load_kb_from_s3()
+        if not kb_docs:
+            return {"error": "Base de conhecimento vazia ou indisponível."}
+
+        query_vector = get_query_embedding(query)
+        scored_docs = []
+
+        # Como os vetores estão normalizados, a similaridade de cosseno é o produto escalar
+        for doc in kb_docs:
+            doc_vec = doc.get("embedding", [])
+            similarity = sum(a * b for a, b in zip(query_vector, doc_vec))
+            scored_docs.append({
+                "title": doc.get("title"),
+                "content": doc.get("content"),
+                "score": round(similarity, 4)
+            })
+
+        # Ordena pelo maior score e pega os 2 melhores resultados
+        scored_docs.sort(key=lambda x: x["score"], reverse=True)
+        top_results = scored_docs[:2]
+
+        return {
+            "query": query,
+            "results": top_results
+        }
+    except Exception as e:
+        return {"error": f"Falha na busca da base de conhecimento: {str(e)}"}
+
 def call_tool(tool_name: str, tool_input: Dict[str, Any]) -> Dict[str, Any]:
     if tool_name == "get_weather":
         return execute_get_weather(tool_input.get("city", ""))
+    elif tool_name == "search_knowledge_base":
+        return execute_search_knowledge_base(tool_input.get("query", ""))
     return {"error": f"Ferramenta desconhecida: {tool_name}"}
 
 # --- GERENCIAMENTO DE MEMÓRIA (DYNAMODB) ---
@@ -87,7 +169,6 @@ def load_memory(session_id: str) -> List[Dict[str, Any]]:
 
 def save_memory(session_id: str, messages: List[Dict[str, Any]]):
     try:
-        # Mantém apenas as últimas 20 mensagens para economizar contexto e tokens
         truncated_history = messages[-20:]
         table.put_item(
             Item={
@@ -102,7 +183,6 @@ def save_memory(session_id: str, messages: List[Dict[str, Any]]):
 def lambda_handler(event, context):
     print("Received event:", json.dumps(event))
     
-    # Suporte tanto a invocação direta quanto via Function URL (HTTP)
     body = event
     if "body" in event and event["body"]:
         if isinstance(event["body"], str):
@@ -133,10 +213,11 @@ def lambda_handler(event, context):
         {
             "text": (
                 "Você é um assistente inteligente e prestativo com capacidades agênticas. "
-                "Você possui acesso a ferramentas em tempo real para responder com precisão. "
-                "Sempre que o usuário perguntar sobre o clima ou temperatura de algum lugar, "
-                "use obrigatoriamente a ferramenta get_weather para obter os dados atualizados antes de responder. "
-                "Responda sempre de forma clara e amigável em português."
+                "Você possui acesso a ferramentas em tempo real para responder com precisão.\n"
+                "- Quando o usuário perguntar sobre clima ou temperatura de alguma cidade, use get_weather.\n"
+                "- Quando o usuário perguntar sobre políticas da empresa, trabalho remoto, reembolso de despesas, "
+                "benefícios ou suporte de TI, use obrigatoriamente a ferramenta search_knowledge_base para consultar os documentos oficiais.\n"
+                "Responda sempre com base nas ferramentas consultadas de forma clara, educada e concisa em português."
             )
         }
     ]
@@ -163,7 +244,6 @@ def lambda_handler(event, context):
         stop_reason = response.get("stopReason")
 
         if stop_reason == "tool_use":
-            # O modelo decidiu acionar uma ou mais tools
             tool_content = output_msg.get("content", [])
             tool_results = []
             
@@ -185,13 +265,11 @@ def lambda_handler(event, context):
                         }
                     })
 
-            # Envia a resposta da tool de volta para o agente
             messages.append({
                 "role": "user",
                 "content": tool_results
             })
         else:
-            # O agente concluiu a resposta final
             for block in output_msg.get("content", []):
                 if "text" in block:
                     final_response_text += block["text"]
