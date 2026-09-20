@@ -1,8 +1,13 @@
 import json
+import os
 import boto3
 import urllib.request
 import urllib.parse
 from typing import List, Dict, Any
+from langfuse import Langfuse, propagate_attributes
+
+# Inicialização do Langfuse
+langfuse = Langfuse()
 
 # Inicialização dos clientes AWS
 bedrock_client = boto3.client("bedrock-runtime", region_name="us-east-1")
@@ -15,7 +20,6 @@ KB_KEY = "knowledge_base.json"
 MODEL_ID = "amazon.nova-micro-v1:0"
 EMBEDDING_MODEL_ID = "amazon.titan-embed-text-v2:0"
 
-# Cache em memória para os documentos vetoriais dentro da execução quente da Lambda
 _CACHED_KB = None
 
 # --- DEFINIÇÃO DAS TOOLS ---
@@ -128,7 +132,6 @@ def execute_search_knowledge_base(query: str) -> Dict[str, Any]:
         query_vector = get_query_embedding(query)
         scored_docs = []
 
-        # Como os vetores estão normalizados, a similaridade de cosseno é o produto escalar
         for doc in kb_docs:
             doc_vec = doc.get("embedding", [])
             similarity = sum(a * b for a, b in zip(query_vector, doc_vec))
@@ -138,7 +141,6 @@ def execute_search_knowledge_base(query: str) -> Dict[str, Any]:
                 "score": round(similarity, 4)
             })
 
-        # Ordena pelo maior score e pega os 2 melhores resultados
         scored_docs.sort(key=lambda x: x["score"], reverse=True)
         top_results = scored_docs[:2]
 
@@ -200,15 +202,6 @@ def lambda_handler(event, context):
             "body": json.dumps({"error": "O campo 'prompt' é obrigatório."})
         }
 
-    # 1. Carrega histórico de memória
-    messages = load_memory(session_id)
-
-    # 2. Adiciona a nova mensagem do usuário
-    messages.append({
-        "role": "user",
-        "content": [{"text": user_prompt}]
-    })
-
     system_prompts = [
         {
             "text": (
@@ -222,61 +215,107 @@ def lambda_handler(event, context):
         }
     ]
 
-    # 3. Loop ReAct Agêntico
-    max_steps = 5
-    step = 0
     final_response_text = ""
 
-    while step < max_steps:
-        step += 1
-        
-        response = bedrock_client.converse(
-            modelId=MODEL_ID,
-            messages=messages,
-            system=system_prompts,
-            toolConfig=TOOL_CONFIG,
-            inferenceConfig={"temperature": 0.3, "maxTokens": 1000}
-        )
+    # Tracing com Langfuse v3 usando propagate_attributes e start_as_current_observation
+    with propagate_attributes(session_id=session_id):
+        with langfuse.start_as_current_observation(name="agent-conversation", input={"prompt": user_prompt}) as root_obs:
+            # 1. Carrega histórico de memória
+            messages = load_memory(session_id)
 
-        output_msg = response["output"]["message"]
-        messages.append(output_msg)
-
-        stop_reason = response.get("stopReason")
-
-        if stop_reason == "tool_use":
-            tool_content = output_msg.get("content", [])
-            tool_results = []
-            
-            for content_block in tool_content:
-                if "toolUse" in content_block:
-                    tool_use = content_block["toolUse"]
-                    tool_id = tool_use["toolUseId"]
-                    tool_name = tool_use["name"]
-                    tool_args = tool_use.get("input", {})
-                    
-                    print(f"[Tool Call] Executando {tool_name} com args: {tool_args}")
-                    result_data = call_tool(tool_name, tool_args)
-                    print(f"[Tool Result] {result_data}")
-
-                    tool_results.append({
-                        "toolResult": {
-                            "toolUseId": tool_id,
-                            "content": [{"json": result_data}]
-                        }
-                    })
-
+            # 2. Adiciona a nova mensagem do usuário
             messages.append({
                 "role": "user",
-                "content": tool_results
+                "content": [{"text": user_prompt}]
             })
-        else:
-            for block in output_msg.get("content", []):
-                if "text" in block:
-                    final_response_text += block["text"]
-            break
 
-    # 4. Salva a conversa atualizada na memória
-    save_memory(session_id, messages)
+            # 3. Loop ReAct Agêntico
+            max_steps = 5
+            step = 0
+
+            while step < max_steps:
+                step += 1
+                
+                with langfuse.start_as_current_observation(
+                    name=f"bedrock-step-{step}",
+                    as_type="generation",
+                    model=MODEL_ID,
+                    input=messages[-2:],
+                    model_parameters={"temperature": 0.3, "maxTokens": 1000}
+                ) as gen_obs:
+                    response = bedrock_client.converse(
+                        modelId=MODEL_ID,
+                        messages=messages,
+                        system=system_prompts,
+                        toolConfig=TOOL_CONFIG,
+                        inferenceConfig={"temperature": 0.3, "maxTokens": 1000}
+                    )
+
+                    output_msg = response["output"]["message"]
+                    messages.append(output_msg)
+
+                    stop_reason = response.get("stopReason")
+                    usage = response.get("usage", {})
+
+                    gen_obs.update(
+                        output=output_msg,
+                        usage_details={
+                            "input": usage.get("inputTokens", 0),
+                            "output": usage.get("outputTokens", 0),
+                            "total": usage.get("totalTokens", 0)
+                        }
+                    )
+
+                if stop_reason == "tool_use":
+                    tool_content = output_msg.get("content", [])
+                    tool_results = []
+                    
+                    for content_block in tool_content:
+                        if "toolUse" in content_block:
+                            tool_use = content_block["toolUse"]
+                            tool_id = tool_use["toolUseId"]
+                            tool_name = tool_use["name"]
+                            tool_args = tool_use.get("input", {})
+                            
+                            print(f"[Tool Call] Executando {tool_name} com args: {tool_args}")
+                            
+                            with langfuse.start_as_current_observation(
+                                name=f"tool-{tool_name}",
+                                as_type="span",
+                                input=tool_args
+                            ) as tool_obs:
+                                result_data = call_tool(tool_name, tool_args)
+                                print(f"[Tool Result] {result_data}")
+                                tool_obs.update(output=result_data)
+
+                            tool_results.append({
+                                "toolResult": {
+                                    "toolUseId": tool_id,
+                                    "content": [{"json": result_data}]
+                                }
+                            })
+
+                    messages.append({
+                        "role": "user",
+                        "content": tool_results
+                    })
+                else:
+                    for block in output_msg.get("content", []):
+                        if "text" in block:
+                            final_response_text += block["text"]
+                    break
+
+            # 4. Salva a conversa atualizada na memória
+            save_memory(session_id, messages)
+
+            # 5. Finaliza a observação raiz
+            root_obs.update(output={"response": final_response_text})
+
+    # 6. Flush síncrono da telemetria
+    try:
+        langfuse.flush()
+    except Exception as e:
+        print(f"Erro no flush do Langfuse: {e}")
 
     return {
         "statusCode": 200,

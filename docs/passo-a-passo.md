@@ -1,6 +1,6 @@
 # Guia Passo a Passo: Construção do Agente Serverless no Amazon Bedrock
 
-Este documento detalha todos os passos executados para configurar, construir, fazer o deploy e testar o agente de IA Serverless com suporte a **Tool Calling**, **Memória Conversacional**, **Exposição via HTTP API**, **Autenticação JWT com Amazon Cognito** e **RAG Serverless via Amazon S3 + Titan Embeddings V2**.
+Este documento detalha todos os passos executados para configurar, construir, fazer o deploy e testar o agente de IA Serverless com suporte a **Tool Calling**, **Memória Conversacional**, **Exposição via HTTP API**, **Autenticação JWT com Amazon Cognito**, **RAG Serverless via Amazon S3** e **Observabilidade & Tracing com Langfuse**.
 
 ---
 
@@ -63,40 +63,19 @@ Para manter o custo em $0 sem utilizar serviços caros como OpenSearch Serverles
    - Gera vetores de embeddings normalizados de 512 dimensões via modelo **Amazon Titan Text Embeddings V2** (`amazon.titan-embed-text-v2:0`).
    - Salva o índice em `s3://agent-kb-<AWS_ACCOUNT_ID>/knowledge_base.json`.
 
-3. **Execução da Ingestão:**
-   ```bash
-   python3 ingest_kb.py
-   ```
-
 ---
 
-## 5. Desenvolvimento do Código do Agente (Python)
-
-Arquivo principal: [`lambda_function.py`](../lambda_function.py)
-
-Componentes implementados:
-- **Ferramenta `get_weather`:** Consulta previsão do tempo em tempo real via [Open-Meteo](https://open-meteo.com/).
-- **Ferramenta `search_knowledge_base` (RAG):**
-  - Recebe a dúvida do usuário.
-  - Gera o embedding da query via `amazon.titan-embed-text-v2:0`.
-  - Baixa e faz cache em memória dos vetores do S3.
-  - Calcula a similaridade de cosseno via produto escalar vetorial e retorna os top 2 trechos mais aderentes.
-- **Gerenciamento de Memória:** Carrega e persiste turnos de mensagens no DynamoDB (janela deslizante de 20 mensagens).
-- **Loop Agêntico ReAct:** Orquestra ferramentas e raciocínio com o Amazon Nova Micro.
-
----
-
-## 6. Provedor de Identidade e Autenticação (Amazon Cognito)
+## 5. Provedor de Identidade e Autenticação (Amazon Cognito)
 
 1. **Criação do Cognito User Pool:**
    - Pool ID: `<COGNITO_USER_POOL_ID>`
-   - Client ID: `<COGNITO_APP_CLIENT_ID>` (sem segredo para SPAs/CLI).
+   - Client ID: `<COGNITO_APP_CLIENT_ID>`
 2. **Criação de Usuário de Teste:**
-   - Usuário: `testuser` com senha permanente.
+   - Usuário: `testuser` com senha permanente definida.
 
 ---
 
-## 7. Exposição via Amazon API Gateway com JWT Authorizer
+## 6. Exposição via Amazon API Gateway com JWT Authorizer
 
 1. **HTTP API v2:** `weather-agent-api` (`<API_GATEWAY_ID>`).
 2. **Integração:** `AWS_PROXY` (Payload v2.0) apontando para a Lambda `weather-agent-demo`.
@@ -105,16 +84,43 @@ Componentes implementados:
 
 ---
 
+## 7. Observabilidade & Tracing com Langfuse
+
+Para rastreamento de custos por token, latência de tools e inspeção do raciocínio agêntico:
+
+1. **Configuração de Variáveis de Ambiente na Lambda:**
+   - `LANGFUSE_PUBLIC_KEY`: Chave pública do projeto Langfuse.
+   - `LANGFUSE_SECRET_KEY`: Chave secreta do projeto Langfuse.
+   - `LANGFUSE_HOST`: Endpoint de ingestão do Langfuse (`https://us.cloud.langfuse.com` ou `https://cloud.langfuse.com`).
+   - Configurado via `aws lambda update-function-configuration` (chaves protegidas e fora do Git).
+
+2. **Instalação dos Binários Compatíveis com AWS Lambda:**
+   - Instalados os wheels pré-compilados para Linux x86_64:
+     ```bash
+     pip install --platform manylinux2014_x86_64 --target ./package --implementation cp --python-version 3.12 --only-binary=:all: -q langfuse
+     ```
+
+3. **Instrumentação no Código Python ([`lambda_function.py`](../lambda_function.py)):**
+   - Propagação de sessão: `with propagate_attributes(session_id=session_id):`
+   - Trace raiz: `with langfuse.start_as_current_observation(name="agent-conversation", ...)`
+   - Spans de Ferramentas: `with langfuse.start_as_current_observation(name=f"tool-{name}", as_type="span", ...)`
+   - Spans de Inferência: `with langfuse.start_as_current_observation(name=f"bedrock-step-{step}", as_type="generation", model="amazon.nova-micro-v1:0", ...)` com detalhamento de tokens.
+   - Envio de telemetria síncrono: `langfuse.flush()`.
+
+---
+
 ## 8. Testes e Validações
 
-Executados através do script automatizado [`test_agent.sh`](../test_agent.sh):
+Executados através do script utilitário [`test_agent.sh`](../test_agent.sh):
 
-1. **RAG (Trabalho Remoto):**
-   - Pergunta: *"Quantos dias por semana eu posso fazer home office e qual o valor do auxílio?"*
-   - Resposta: O agente consultou `search_knowledge_base` e respondeu com exatidão: até 3 dias por semana e R$ 150,00 de auxílio.
-2. **RAG (Reembolso de Despesas):**
-   - Pergunta: *"E quanto a refeição em viagens? Posso pedir reembolso de cerveja?"*
-   - Resposta: O agente buscou as regras e informou que bebidas alcoólicas não são reembolsáveis.
-3. **Multi-Tool (Clima na mesma sessão):**
-   - Pergunta: *"Mudando de assunto, como está o clima em Manaus agora?"*
-   - Resposta: O agente mudou para a tool `get_weather` e retornou a temperatura e umidade de Manaus.
+```bash
+./test_agent.sh "sessao-langfuse-final" "Qual é o horário de atendimento do suporte de TI e como aciono o plantão?"
+./test_agent.sh "sessao-langfuse-final" "Obrigado! E como está o clima em Fortaleza agora?"
+```
+
+- **Resultados:**
+  - Autenticação Cognito bem-sucedida.
+  - RAG consultado para a política de TI.
+  - Clima consultado para Fortaleza.
+  - Memória conversacional mantida entre os turnos.
+  - **Traces, Spans, contagem de tokens e custos em dólar sincronizados no dashboard do Langfuse Cloud.**
