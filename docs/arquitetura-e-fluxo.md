@@ -1,6 +1,6 @@
 # Arquitetura e Fluxo do Agente de IA Serverless
 
-Este documento descreve a arquitetura técnica, os recursos AWS envolvidos, a base de conhecimento vetorial (RAG), o ecossistema de autenticação e a camada de observabilidade com Langfuse.
+Este documento descreve a arquitetura técnica, os recursos AWS envolvidos, a base de conhecimento vetorial (RAG), o ecossistema de autenticação, a camada de observabilidade com Langfuse e a governança financeira.
 
 ---
 
@@ -16,6 +16,10 @@ flowchart TB
     end
 
     subgraph AWS["AWS Cloud (us-east-1)"]
+        subgraph Governance["Governança Financeira"]
+            Budget["AWS Budgets\nAlerta: >= $0.01 USD\nDestinatário: e-mail"]
+        end
+
         subgraph Auth["Provedor de Identidade (IdP)"]
             Cognito["Amazon Cognito User Pool\n(agent-users-pool)\nApp Client: agent-app-client"]
         end
@@ -38,13 +42,13 @@ flowchart TB
             BedrockEmbed["Amazon Titan Embeddings V2\n(amazon.titan-embed-text-v2:0)\nVetorização de Queries"]
         end
 
-        subgraph Monitoring["Observabilidade"]
+        subgraph Monitoring["Observabilidade AWS"]
             CW["Amazon CloudWatch Logs"]
         end
     end
 
     subgraph Observability["Observabilidade LLM Dedicada"]
-        LangfuseCloud["Langfuse Cloud\n(Traces, Spans, Tokens, Custos $)\ncloud.langfuse.com"]
+        LangfuseCloud["Langfuse Cloud\n(cloud.langfuse.com)\nTraces, Spans, Tokens, Custos $"]
     end
 
     subgraph External["APIs Externas"]
@@ -77,6 +81,7 @@ flowchart TB
 
 | Recurso | Nome / Identificador | Finalidade | Modelo de Custo |
 | :--- | :--- | :--- | :--- |
+| **AWS Budgets** | `My Zero-Spend Budget` | Monitoramento contínuo de faturamento com alerta em `$0.01 USD`. | Gratuito (primeiros 2 budgets sem custo). |
 | **Amazon Cognito** | `agent-users-pool` (`<COGNITO_USER_POOL_ID>`) | Provedor de identidade (IdP), emissão de tokens JWT para usuários. | Free Tier perpétuo: até 50.000 usuários ativos/mês (MAU). |
 | **Amazon API Gateway** | `weather-agent-api` (`<API_GATEWAY_ID>`) | Roteamento HTTP, validação de tokens JWT (Authorizer) e bloqueio 401 na borda. | Free Tier: 1 milhão de chamadas gratuitas/mês. |
 | **AWS Lambda** | `weather-agent-demo` | Executa a lógica do agente, loop ReAct, similaridade de cosseno, chamadas de tools e telemetria. | Free Tier: 1 milhão de requisições gratuitas/mês. |
@@ -90,15 +95,78 @@ flowchart TB
 
 ---
 
-## 3. Diagrama de Rastreamento no Langfuse (Árvore de Spans)
+## 3. Diagrama de Sequência Completo (Autenticação + RAG + Telemetria)
 
-Abaixo é ilustrada a hierarquia de spans que o Langfuse recebe para cada interação com o agente:
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User as Usuário / Cliente
+    participant Cognito as Amazon Cognito (IdP)
+    participant APIGW as API Gateway (JWT Authorizer)
+    participant Lambda as AWS Lambda (Handler)
+    participant Dynamo as DynamoDB (agent_memory)
+    participant Bedrock as Bedrock (Nova Micro)
+    participant Embed as Bedrock (Titan Embeddings V2)
+    participant S3 as Amazon S3 (knowledge_base.json)
+    participant Langfuse as Langfuse Cloud (cloud.langfuse.com)
+
+    Note over User,Cognito: 1. Autenticação Prévia
+    User->>Cognito: Inicia sessão (Username + Password)
+    Cognito-->>User: Retorna JWT IdToken (RS256)
+
+    Note over User,APIGW: 2. Requisição Segura
+    User->>APIGW: POST /chat (Header: Authorization Bearer JWT)
+    
+    alt Token Ausente ou Inválido
+        APIGW-->>User: 401 Unauthorized (bloqueio imediato na borda)
+    else Token Válido
+        APIGW->>Lambda: Dispara evento AWS_PROXY v2.0
+        
+        Note over Lambda,Langfuse: Inicia Root Trace (propagate_attributes)
+        Lambda->>Dynamo: GetItem(session_id)
+        Dynamo-->>Lambda: Retorna mensagens anteriores
+        Lambda->>Lambda: Anexa prompt do usuário
+
+        rect rgb(255, 250, 240)
+            note over Lambda,Bedrock: Loop ReAct - Decisão
+            Lambda->>Bedrock: converse(messages, system, toolConfig)
+            Bedrock-->>Lambda: stopReason = "tool_use" (search_knowledge_base)
+        end
+
+        rect rgb(240, 255, 240)
+            note over Lambda,S3: Execução de Tool (RAG)
+            Lambda->>Embed: Gera vetor da pergunta
+            Embed-->>Lambda: Vetor 512d
+            Lambda->>S3: get_object(knowledge_base.json)
+            S3-->>Lambda: Documentos e embeddings
+            Lambda->>Lambda: Similaridade de cosseno (Top Chunks)
+        end
+
+        rect rgb(255, 250, 240)
+            note over Lambda,Bedrock: Síntese Final
+            Lambda->>Bedrock: converse(messages + toolResult)
+            Bedrock-->>Lambda: stopReason = "end_turn" + contagem de tokens
+        end
+
+        Lambda->>Dynamo: PutItem(session_id, histórico atualizado)
+        
+        Note over Lambda,Langfuse: Flush de Telemetria (Traces, Spans, Tokens, Custos)
+        Lambda->>Langfuse: Envio síncrono de observações (langfuse.flush())
+
+        Lambda-->>APIGW: HTTP 200 { session_id, response }
+        APIGW-->>User: Resposta JSON final
+    end
+```
+
+---
+
+## 4. Diagrama da Árvore de Rastreamento (Langfuse Spans)
 
 ```mermaid
 flowchart TD
-    Trace["Trace: agent-conversation\n(session_id, input prompt, output final, latência total, custo $)"]
+    Trace["Trace: agent-conversation\n(session_id: 'sessao-demo', input: prompt, output: resposta final)"]
     
-    Trace --> Gen1["Generation: bedrock-step-1\n(Model: amazon.nova-micro-v1:0)\nOutput: toolUse\nTokens: in/out"]
-    Trace --> ToolSpan["Span: tool-search_knowledge_base\n(Input: query)\n(Output: top_results com scores)\nLatência da Tool"]
-    Trace --> Gen2["Generation: bedrock-step-2\n(Model: amazon.nova-micro-v1:0)\nOutput: Resposta final sintetizada\nTokens: in/out"]
+    Trace --> Gen1["Generation: bedrock-step-1\n(Model: amazon.nova-micro-v1:0)\nOutput: toolUse\nUsage: Input/Output Tokens"]
+    Trace --> ToolSpan["Span: tool-search_knowledge_base\n(Input: query)\n(Output: top 2 documentos com score)\nLatência de Recuperação"]
+    Trace --> Gen2["Generation: bedrock-step-2\n(Model: amazon.nova-micro-v1:0)\nOutput: Resposta final elaborada\nUsage: Input/Output Tokens\nCálculo de Custo em $"]
 ```

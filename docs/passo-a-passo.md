@@ -1,27 +1,50 @@
 # Guia Passo a Passo: Construção do Agente Serverless no Amazon Bedrock
 
-Este documento detalha todos os passos executados para configurar, construir, fazer o deploy e testar o agente de IA Serverless com suporte a **Tool Calling**, **Memória Conversacional**, **Exposição via HTTP API**, **Autenticação JWT com Amazon Cognito**, **RAG Serverless via Amazon S3** e **Observabilidade & Tracing com Langfuse**.
+Este documento detalha todos os passos executados para configurar, construir, proteger, monitorar e testar o agente de IA Serverless com suporte a:
+- **Tool Calling & Loop ReAct** (Amazon Bedrock Nova Micro).
+- **Memória Conversacional** (Amazon DynamoDB).
+- **Exposição Segura via HTTP API** (Amazon API Gateway v2).
+- **Autenticação JWT** (Amazon Cognito User Pool).
+- **RAG Serverless com Custo Zero** (Amazon S3 + Bedrock Titan Embeddings V2).
+- **Observabilidade & Tracing de LLM** (Langfuse Cloud).
+- **Trava de Segurança Financeira** (AWS Budgets).
 
 ---
 
 ## 1. Configuração e Autenticação no AWS CLI
 
 1. **Criação do Usuário IAM:**
-   - Criado usuário IAM (`iam-agent`) no console AWS com permissões para gerenciar Bedrock, Lambda, DynamoDB, API Gateway, Cognito, S3 e CloudWatch.
+   - Criado usuário IAM (`iam-agent`) no console AWS com permissões para gerenciar Bedrock, Lambda, DynamoDB, API Gateway, Cognito, S3, CloudWatch e Budgets.
    - Gerada uma chave de acesso para Command Line Interface (CLI): `AWS_ACCESS_KEY_ID` e `AWS_SECRET_ACCESS_KEY`.
 
 2. **Configuração da Máquina Local:**
    - Executado `aws configure` definindo:
-     - **Região:** `us-east-1` (US East - N. Virginia).
+     - **Região:** `us-east-1` (US East - N. Virginia), por ter o maior catálogo de modelos e menor custo de inferência.
      - **Formato de saída:** `json`.
 
-3. **Verificação de Identidade e Acesso:**
+3. **Verificação de Identidade e Teste de Modelo:**
    - Executado `aws sts get-caller-identity`.
-   - Testada a chamada inicial de inferência no Bedrock usando a API unificada `converse` com o modelo **Amazon Nova Micro** (`amazon.nova-micro-v1:0`).
+   - Testada a chamada inicial de inferência no Bedrock usando a API unificada `converse` com o modelo **Amazon Nova Micro** (`amazon.nova-micro-v1:0`):
+     ```bash
+     aws bedrock-runtime converse \
+       --model-id "amazon.nova-micro-v1:0" \
+       --messages '[{"role": "user", "content": [{"text": "Olá!"}]}]' \
+       --region us-east-1
+     ```
 
 ---
 
-## 2. Provisionamento da Tabela de Memória (Amazon DynamoDB)
+## 2. Configuração do Orçamento de Segurança (AWS Budgets)
+
+Para garantir proteção absoluta contra cobranças inesperadas:
+- **Orçamento:** `My Zero-Spend Budget`
+- **Limite:** `$1.00 USD/mês`
+- **Threshold de Alarme:** `$0.01 USD` (dispara notificação por e-mail no primeiro centavo de gasto real).
+- **Destinatário:** Notificação configurada para `<SEU_EMAIL>`.
+
+---
+
+## 3. Provisionamento da Tabela de Memória (Amazon DynamoDB)
 
 - **Tabela:** `agent_memory`
 - **Partition Key:** `session_id` (String)
@@ -38,89 +61,91 @@ Este documento detalha todos os passos executados para configurar, construir, fa
 
 ---
 
-## 3. Configuração de Permissões (AWS IAM Role)
+## 4. Configuração de Permissões (AWS IAM Role)
 
 Role: `agent-lambda-role` (entidade de confiança: `lambda.amazonaws.com`).
 
 Políticas anexadas:
-- `AWSLambdaBasicExecutionRole` (logs no CloudWatch).
+- `AWSLambdaBasicExecutionRole` (gravação de logs no CloudWatch).
 - `AgentBedrockDynamoPolicy`: permissões para `bedrock:InvokeModel` e leitura/escrita na tabela `agent_memory`.
-- `AgentS3KnowledgeBasePolicy`: permissões de `s3:GetObject` e `s3:ListBucket` no bucket da base de conhecimento.
+- `AgentS3KnowledgeBasePolicy`: permissões de `s3:GetObject` e `s3:ListBucket` no bucket `agent-kb-<AWS_ACCOUNT_ID>`.
 
 ---
 
-## 4. Implementação do RAG Serverless via Amazon S3
+## 5. Implementação do RAG Serverless via Amazon S3
 
-Para manter o custo em $0 sem utilizar serviços caros como OpenSearch Serverless:
+Substituindo bancos vetoriais caros (como OpenSearch Serverless) por cálculo de cosseno direto na Lambda com custo $0:
 
 1. **Criação do Bucket S3:**
    ```bash
    aws s3 mb s3://agent-kb-<AWS_ACCOUNT_ID> --region us-east-1
    ```
 
-2. **Script de Ingestão de Documentos (`ingest_kb.py`):**
+2. **Ingestão e Vetorização de Documentos (`ingest_kb.py`):**
    - Cria documentos com políticas de trabalho remoto, reembolso e suporte de TI.
-   - Gera vetores de embeddings normalizados de 512 dimensões via modelo **Amazon Titan Text Embeddings V2** (`amazon.titan-embed-text-v2:0`).
+   - Gera vetores normalizados de 512 dimensões via **Amazon Titan Text Embeddings V2** (`amazon.titan-embed-text-v2:0`).
    - Salva o índice em `s3://agent-kb-<AWS_ACCOUNT_ID>/knowledge_base.json`.
 
 ---
 
-## 5. Provedor de Identidade e Autenticação (Amazon Cognito)
+## 6. Provedor de Identidade e Autenticação (Amazon Cognito)
 
 1. **Criação do Cognito User Pool:**
    - Pool ID: `<COGNITO_USER_POOL_ID>`
-   - Client ID: `<COGNITO_APP_CLIENT_ID>`
+   - Client ID: `<COGNITO_APP_CLIENT_ID>` (sem segredo para SPAs, CLI e Mobile).
 2. **Criação de Usuário de Teste:**
    - Usuário: `testuser` com senha permanente definida.
 
 ---
 
-## 6. Exposição via Amazon API Gateway com JWT Authorizer
+## 7. Exposição via Amazon API Gateway com JWT Authorizer
 
 1. **HTTP API v2:** `weather-agent-api` (`<API_GATEWAY_ID>`).
 2. **Integração:** `AWS_PROXY` (Payload v2.0) apontando para a Lambda `weather-agent-demo`.
 3. **JWT Authorizer:** Conectado ao User Pool do Cognito validando o header `Authorization: Bearer <token>` na borda.
-4. **Rota Protegida:** `POST /chat`.
+4. **Rota Protegida:** `POST /chat`. Chamadas sem token recebem `HTTP 401 Unauthorized` na borda sem invocar a Lambda.
 
 ---
 
-## 7. Observabilidade & Tracing com Langfuse
+## 8. Observabilidade & Tracing com Langfuse Cloud
 
-Para rastreamento de custos por token, latência de tools e inspeção do raciocínio agêntico:
+1. **Armazenamento Seguro de Segredos:**
+   - As chaves de API (`LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`) ficam salvas no `.env` local protegido pelo `.gitignore`.
+   - Injetadas nas Variáveis de Ambiente da Lambda via AWS CLI.
+   - Configurada a URL correta da região Global/Europa: `LANGFUSE_BASE_URL="https://cloud.langfuse.com"`.
 
-1. **Configuração de Variáveis de Ambiente na Lambda:**
-   - `LANGFUSE_PUBLIC_KEY`: Chave pública do projeto Langfuse.
-   - `LANGFUSE_SECRET_KEY`: Chave secreta do projeto Langfuse.
-   - `LANGFUSE_HOST`: Endpoint de ingestão do Langfuse (`https://us.cloud.langfuse.com` ou `https://cloud.langfuse.com`).
-   - Configurado via `aws lambda update-function-configuration` (chaves protegidas e fora do Git).
-
-2. **Instalação dos Binários Compatíveis com AWS Lambda:**
-   - Instalados os wheels pré-compilados para Linux x86_64:
+2. **Empacotamento de Binários Compatíveis com Linux Lambda:**
+   - Baixados wheels compatíveis com `manylinux2014_x86_64` para Python 3.12:
      ```bash
      pip install --platform manylinux2014_x86_64 --target ./package --implementation cp --python-version 3.12 --only-binary=:all: -q langfuse
      ```
 
-3. **Instrumentação no Código Python ([`lambda_function.py`](../lambda_function.py)):**
-   - Propagação de sessão: `with propagate_attributes(session_id=session_id):`
+3. **Instrumentação Idiomática Langfuse v3 no Código ([`lambda_function.py`](../lambda_function.py)):**
+   - Propagação de contexto: `with propagate_attributes(session_id=session_id):`
    - Trace raiz: `with langfuse.start_as_current_observation(name="agent-conversation", ...)`
    - Spans de Ferramentas: `with langfuse.start_as_current_observation(name=f"tool-{name}", as_type="span", ...)`
-   - Spans de Inferência: `with langfuse.start_as_current_observation(name=f"bedrock-step-{step}", as_type="generation", model="amazon.nova-micro-v1:0", ...)` com detalhamento de tokens.
-   - Envio de telemetria síncrono: `langfuse.flush()`.
+   - Spans de Inferência: `with langfuse.start_as_current_observation(name=f"bedrock-step-{step}", as_type="generation", ...)`
+   - Despacho da telemetria: `langfuse.flush()`.
 
 ---
 
-## 8. Testes e Validações
+## 9. Testes e Validações de Ponta a Ponta
 
 Executados através do script utilitário [`test_agent.sh`](../test_agent.sh):
 
 ```bash
-./test_agent.sh "sessao-langfuse-final" "Qual é o horário de atendimento do suporte de TI e como aciono o plantão?"
-./test_agent.sh "sessao-langfuse-final" "Obrigado! E como está o clima em Fortaleza agora?"
+# 1. Consulta RAG (Home Office)
+./test_agent.sh "sessao-demo" "Quantos dias por semana posso fazer home office?"
+
+# 2. Consulta RAG com Memória (Reembolso de Despesas)
+./test_agent.sh "sessao-demo" "E quanto a reembolso de almoço em viagem?"
+
+# 3. Consulta de Clima na mesma sessão (Multi-Tool)
+./test_agent.sh "sessao-demo" "Como está o clima em Manaus agora?"
 ```
 
-- **Resultados:**
-  - Autenticação Cognito bem-sucedida.
-  - RAG consultado para a política de TI.
-  - Clima consultado para Fortaleza.
-  - Memória conversacional mantida entre os turnos.
-  - **Traces, Spans, contagem de tokens e custos em dólar sincronizados no dashboard do Langfuse Cloud.**
+- **Resultados Validados:**
+  - `HTTP 200 OK` para todas as requisições autenticadas.
+  - Bloqueio imediato `HTTP 401` para requisições sem JWT válido.
+  - Memória de conversação contextual preservada entre múltiplos turnos.
+  - Painel do Langfuse Cloud recebendo traces, spans de tools, contagem de tokens de entrada/saída e custos em dólares sem nenhum erro.
