@@ -1,22 +1,22 @@
 # Guia Passo a Passo: Construção do Agente Serverless no Amazon Bedrock
 
-Este documento detalha todos os passos executados para configurar, construir, fazer o deploy e testar o agente de IA Serverless com suporte a **Tool Calling**, **Memória Conversacional** e **Exposição via HTTP API** utilizando serviços da AWS com foco em custo mínimo.
+Este documento detalha todos os passos executados para configurar, construir, fazer o deploy e testar o agente de IA Serverless com suporte a **Tool Calling**, **Memória Conversacional**, **Exposição via HTTP API** e **Autenticação JWT com Amazon Cognito** utilizando serviços da AWS com foco em custo mínimo.
 
 ---
 
 ## 1. Configuração e Autenticação no AWS CLI
 
 1. **Criação do Usuário IAM:**
-   - Criado usuário IAM (`iam-agent`) no console AWS com permissões para gerenciar Bedrock, Lambda, DynamoDB, API Gateway e CloudWatch.
+   - Criado usuário IAM (`iam-agent`) no console AWS com permissões para gerenciar Bedrock, Lambda, DynamoDB, API Gateway, Cognito e CloudWatch.
    - Gerada uma chave de acesso para Command Line Interface (CLI): `AWS_ACCESS_KEY_ID` e `AWS_SECRET_ACCESS_KEY`.
 
 2. **Configuração da Máquina Local:**
    - Executado `aws configure` definindo:
-     - **Região:** `us-east-1` (US East - N. Virginia), escolhida pela maior disponibilidade de modelos e menores custos de inferência.
+     - **Região:** `us-east-1` (US East - N. Virginia).
      - **Formato de saída:** `json`.
 
 3. **Verificação de Identidade e Acesso:**
-   - Executado `aws sts get-caller-identity` para confirmar que o perfil local estava autenticado.
+   - Executado `aws sts get-caller-identity`.
    - Testada a chamada inicial de inferência no Bedrock usando a API unificada `converse` com o modelo **Amazon Nova Micro** (`amazon.nova-micro-v1:0`):
      ```bash
      aws bedrock-runtime converse \
@@ -28,8 +28,6 @@ Este documento detalha todos os passos executados para configurar, construir, fa
 ---
 
 ## 2. Provisionamento da Tabela de Memória (Amazon DynamoDB)
-
-Para persistir o histórico da conversa entre turnos por sessão:
 
 - **Tabela:** `agent_memory`
 - **Partition Key:** `session_id` (String)
@@ -48,14 +46,12 @@ Para persistir o histórico da conversa entre turnos por sessão:
 
 ## 3. Configuração de Permissões (AWS IAM Role)
 
-A função Lambda precisa de permissões para interagir com Bedrock, DynamoDB e CloudWatch:
-
 1. **Criação da Role:**
    - Nome: `agent-lambda-role`
    - Entidade de confiança: `lambda.amazonaws.com`.
 
 2. **Anexação de Políticas:**
-   - Política gerenciada `AWSLambdaBasicExecutionRole` (para escrita de logs).
+   - `AWSLambdaBasicExecutionRole` (para escrita de logs).
    - Política inline `AgentBedrockDynamoPolicy`:
      - `bedrock:InvokeModel` e `bedrock:InvokeModelWithResponseStream` em `*`.
      - `dynamodb:GetItem`, `dynamodb:PutItem`, `dynamodb:UpdateItem` na tabela `arn:aws:dynamodb:us-east-1:*:table/agent_memory`.
@@ -66,17 +62,10 @@ A função Lambda precisa de permissões para interagir com Bedrock, DynamoDB e 
 
 Arquivo principal: [`lambda_function.py`](../lambda_function.py)
 
-Componentes implementados:
-- **Ferramenta `get_weather`:**
-  - Consulta geocodificação e previsão de tempo em tempo real consumindo a API aberta da [Open-Meteo](https://open-meteo.com/) usando a biblioteca padrão do Python (`urllib.request`), sem dependências externas adicionais.
-- **Gerenciamento de Memória:**
-  - Carrega mensagens anteriores da chave `session_id` no DynamoDB.
-  - Trunca as mensagens mais antigas (limite em 20 mensagens) para otimizar custo e janela de contexto.
-  - Grava o estado atualizado após cada rodada de resposta.
-- **Loop Agêntico ReAct (Reason + Act):**
-  - Envia mensagens e especificação de ferramentas para `bedrock_client.converse`.
-  - Quando o modelo retorna `stopReason == "tool_use"`, a Lambda executa a função Python correspondente e devolve o `toolResult` ao modelo.
-  - O loop itera até que o modelo conclua o raciocínio com a resposta final ao usuário (`end_turn`).
+Componentes:
+- **Ferramenta `get_weather`:** Consulta geocodificação e clima via [Open-Meteo](https://open-meteo.com/) usando `urllib.request`.
+- **Gerenciamento de Memória:** Carrega e persiste turnos de mensagens no DynamoDB (janela deslizante de 20 mensagens).
+- **Loop Agêntico ReAct (Reason + Act):** Envia mensagens e especificação de ferramentas para `bedrock_client.converse`. Quando `stopReason == "tool_use"`, executa a função local e devolve `toolResult` até `end_turn`.
 
 ---
 
@@ -102,18 +91,61 @@ Componentes implementados:
 
 ---
 
-## 6. Exposição Pública via Amazon API Gateway (HTTP API v2)
+## 6. Provedor de Identidade e Autenticação (Amazon Cognito)
 
-Para permitir que qualquer cliente HTTP (web, mobile, curl) se conecte ao agente com CORS habilitado:
+Para emitir tokens JWT e proteger os endpoints contra acessos não autorizados:
+
+1. **Criação do Cognito User Pool:**
+   ```bash
+   aws cognito-idp create-user-pool \
+     --pool-name "agent-users-pool" \
+     --policies '{"PasswordPolicy":{"MinimumLength":8,"RequireUppercase":true,"RequireLowercase":true,"RequireNumbers":true,"RequireSymbols":false}}' \
+     --auto-verified-attributes email \
+     --region us-east-1
+   ```
+   *ID gerado:* `<COGNITO_USER_POOL_ID>`
+
+2. **Criação do App Client (sem secret, para SPA / CLI / Mobile):**
+   ```bash
+   aws cognito-idp create-user-pool-client \
+     --user-pool-id "<COGNITO_USER_POOL_ID>" \
+     --client-name "agent-app-client" \
+     --no-generate-secret \
+     --explicit-auth-flows "ALLOW_USER_PASSWORD_AUTH" "ALLOW_REFRESH_TOKEN_AUTH" "ALLOW_USER_SRP_AUTH" \
+     --region us-east-1
+   ```
+   *Client ID gerado:* `<COGNITO_APP_CLIENT_ID>`
+
+3. **Criação do Usuário de Teste:**
+   ```bash
+   aws cognito-idp admin-create-user \
+     --user-pool-id "<COGNITO_USER_POOL_ID>" \
+     --username "testuser" \
+     --user-attributes Name=email,Value="testuser@example.com" Name=email_verified,Value=true \
+     --message-action SUPPRESS \
+     --region us-east-1
+
+   aws cognito-idp admin-set-user-password \
+     --user-pool-id "<COGNITO_USER_POOL_ID>" \
+     --username "testuser" \
+     --password "<COGNITO_USER_PASSWORD>" \
+     --permanent \
+     --region us-east-1
+   ```
+
+---
+
+## 7. Exposição via Amazon API Gateway com JWT Authorizer
 
 1. **Criação da HTTP API:**
    ```bash
    aws apigatewayv2 create-api \
      --name "weather-agent-api" \
      --protocol-type HTTP \
-     --cors-configuration '{"AllowOrigins":["*"],"AllowMethods":["POST","GET","OPTIONS"],"AllowHeaders":["content-type"]}' \
+     --cors-configuration '{"AllowOrigins":["*"],"AllowMethods":["POST","GET","OPTIONS"],"AllowHeaders":["content-type","authorization"]}' \
      --region us-east-1
    ```
+   *API ID:* `<API_GATEWAY_ID>`
 
 2. **Criação da Integração AWS_PROXY com a Lambda:**
    ```bash
@@ -125,12 +157,25 @@ Para permitir que qualquer cliente HTTP (web, mobile, curl) se conecte ao agente
      --region us-east-1
    ```
 
-3. **Criação da Rota `POST /chat` e Stage `$default`:**
+3. **Criação do JWT Authorizer vinculado ao Cognito:**
+   ```bash
+   aws apigatewayv2 create-authorizer \
+     --api-id <API_GATEWAY_ID> \
+     --name "CognitoJWTAuthorizer" \
+     --authorizer-type JWT \
+     --identity-source '$request.header.Authorization' \
+     --jwt-configuration '{"Audience":["<COGNITO_APP_CLIENT_ID>"],"Issuer":"https://cognito-idp.us-east-1.amazonaws.com/<COGNITO_USER_POOL_ID>"}' \
+     --region us-east-1
+   ```
+
+4. **Criação da Rota `POST /chat` Protegida com o Authorizer:**
    ```bash
    aws apigatewayv2 create-route \
      --api-id <API_GATEWAY_ID> \
      --route-key "POST /chat" \
      --target "integrations/q26mcy5" \
+     --authorization-type JWT \
+     --authorizer-id "qa8l1p" \
      --region us-east-1
 
    aws apigatewayv2 create-stage \
@@ -140,7 +185,7 @@ Para permitir que qualquer cliente HTTP (web, mobile, curl) se conecte ao agente
      --region us-east-1
    ```
 
-4. **Permissão para o API Gateway Invocar a Lambda:**
+5. **Permissão de Invocação:**
    ```bash
    aws lambda add-permission \
      --function-name weather-agent-demo \
@@ -153,26 +198,21 @@ Para permitir que qualquer cliente HTTP (web, mobile, curl) se conecte ao agente
 
 ---
 
-## 7. Testes e Validações
+## 8. Testes e Validações de Segurança
 
-Endpoint HTTP de Produção:  
-`POST https://<API_GATEWAY_ID>.execute-api.us-east-1.amazonaws.com/chat`
+Endpoint: `POST https://<API_GATEWAY_ID>.execute-api.us-east-1.amazonaws.com/chat`
 
-Utilizando o script utilitário [`test_agent.sh`](../test_agent.sh) ou `curl`:
-
+### Cenário 1: Chamada sem Token (Bloqueio na Borda)
 ```bash
-curl -X POST https://<API_GATEWAY_ID>.execute-api.us-east-1.amazonaws.com/chat \
+curl -i -X POST https://<API_GATEWAY_ID>.execute-api.us-east-1.amazonaws.com/chat \
   -H "Content-Type: application/json" \
-  -d '{
-    "session_id": "sessao-web-1",
-    "prompt": "Qual é a temperatura em Belo Horizonte agora?"
-  }'
+  -d '{"session_id": "teste", "prompt": "Qual o clima em Madrid?"}'
 ```
+- **Resultado:** Retorno imediato `HTTP/2 401 Unauthorized` sem invocar a Lambda nem gerar custos de computação.
 
-### Casos de teste validados com sucesso:
-1. **Invocação de Tool via HTTP:**
-   - Pergunta: *"Qual é a temperatura em Belo Horizonte agora?"*
-   - Resposta: O agente consultou a Open-Meteo e retornou **22,9°C** com umidade de 54%.
-2. **Continuidade de Memória:**
-   - Pergunta: *"E no Rio de Janeiro? Qual está mais quente?"*
-   - Resposta: O agente recuperou o contexto de Belo Horizonte do DynamoDB, buscou os dados do Rio de Janeiro (**23,8°C**) e respondeu que o Rio de Janeiro estava mais quente.
+### Cenário 2: Chamada Autenticada via [`test_agent.sh`](../test_agent.sh)
+```bash
+./test_agent.sh "sessao-auth-demo" "Qual a temperatura em Roma?"
+./test_agent.sh "sessao-auth-demo" "E em Madri? Qual das duas capitais está mais quente?"
+```
+- **Resultado:** Autenticação automática no Cognito, emissão do JWT, autorização no API Gateway (`HTTP 200`), invocação de tool e preservação da memória comparativa.
