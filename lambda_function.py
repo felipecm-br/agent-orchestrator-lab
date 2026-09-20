@@ -6,8 +6,12 @@ import urllib.parse
 from typing import List, Dict, Any
 from langfuse import Langfuse, propagate_attributes
 
-# Inicialização do Langfuse
-langfuse = Langfuse()
+# Inicialização do Langfuse com fallback explícito
+langfuse = Langfuse(
+    public_key=os.environ.get("LANGFUSE_PUBLIC_KEY"),
+    secret_key=os.environ.get("LANGFUSE_SECRET_KEY"),
+    base_url=os.environ.get("LANGFUSE_BASE_URL", "https://cloud.langfuse.com")
+)
 
 # Inicialização dos clientes AWS
 bedrock_client = boto3.client("bedrock-runtime", region_name="us-east-1")
