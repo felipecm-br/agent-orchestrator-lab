@@ -1,0 +1,8 @@
+# Build and packaging
+*.zip
+__pycache__/
+*.pyc
+
+# Local responses & temp files
+response*.json
+.lazygitrs.port
