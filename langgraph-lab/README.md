@@ -1,15 +1,21 @@
-# Agente Financeiro Doméstico — LangGraph & MCP Lab (`langgraph-lab/`)
+# Acme Hub — LangGraph & MCP Lab (`langgraph-lab/`)
 
-Laboratório enxuto e 100% local (sem chamadas pagas de AWS/LLM) modelando um **Agente Financeiro Doméstico Multi-Tenant** com **LangGraph**, **MCP SDK Python v2**, **OPA/ABAC**, **Pre-Filtering** e **HITL**.
+Case genérico de **Multi-Tenant SaaS Workspace (Helpdesk & Operações)** 100% executável localmente (sem chamadas pagas de AWS/LLM) demonstrando **LangGraph** + **MCP SDK Python v2** + **OPA/ABAC** + **HITL**.
 
-## Domínio & Matriz de Acesso
+## Domínio & Matriz de Acesso (Acme Hub)
 
-- **Isolamento Multi-Tenant:** `family-silva` × `family-souza`.
+- **Isolamento Multi-Tenant:** `org-alpha` × `org-beta`.
 - **Papéis (`roles` no JWT):**
-  - `dependent` → `household_rules`, `personal_notes` (somente `owner_id == user_id`)
-  - `partner` → `household_rules`, `bills_cashflow`, `personal_notes` + consulta de contas (`bills`)
-  - `owner_admin` → tudo (`investments_docs` incluso) + aprovação de pagamento (`approve_bill_payment` com HITL)
-- **3 Especialistas no Grafo:** `finance_rag` (`read`), `bills` (`read` isolado por família e papel), `bill_payment` (`write` crítico com `owner_admin` + `interrupt()` + `idempotency_key`).
+  - `member` → `public_docs`, `user_notes` (somente `owner_id == user_id`)
+  - `operator` → `public_docs`, `ops_playbooks`, `user_notes`
+  - `admin` → `public_docs`, `ops_playbooks`, `billing_contracts`, `user_notes` + aprovação de `approve_refund` (HITL)
+- **3 Especialistas no Grafo:** `docs_rag` (`read`), `tickets` (`read` isolado por tenant), `billing_refund` (`write` crítico com `admin` + `interrupt()` + `idempotency_key`).
+
+## Arquivos
+
+- `orchestrator.py` — `StateGraph` tipado (`AgentState` + `add_messages`), Checkpointer isolado por `thread_id`, Input Guardrail (PII + prompt injection), Policy Gate OPA fail-closed, `trim_messages_safely()`, `search_kb_with_prefilter()` e HITL (`interrupt()` + `Command(resume=...)`).
+- `mcp_server.py` — `MCPServer` (SDK v2) como *Inbound Adapter* hexagonal expondo `search_workspace_kb`, `get_ticket_status`, `policy://acme-hub/guardrails` e `safe_rag_answer_prompt`.
+- `test_orchestrator.py` & `test_mcp_server.py` — 8 testes automatizados validando isolamento por tenant, papel, `owner_id`, PII, HITL, trimming seguro e protocolo MCP.
 
 ## Como rodar
 

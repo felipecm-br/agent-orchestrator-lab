@@ -13,10 +13,10 @@ from orchestrator import (
 def test_pii_redaction_and_multiturn_checkpointer():
     app = build_orchestrator(MemorySaver())
     auth = AuthContext(
-        tenant_id="family-silva",
-        user_id="user-ana",
+        tenant_id="org-alpha",
+        user_id="user-alice",
         session_id="sess-01",
-        roles=["dependent"],
+        roles=["member"],
     )
     cfg = make_config(auth)
 
@@ -35,7 +35,7 @@ def test_pii_redaction_and_multiturn_checkpointer():
 
     r2 = app.invoke(
         {
-            "messages": [HumanMessage(content="Tudo certo?")],
+            "messages": [HumanMessage(content="Tudo certo por aí?")],
             "auth": auth.model_dump(),
             "audit_trail": [],
         },
@@ -44,113 +44,96 @@ def test_pii_redaction_and_multiturn_checkpointer():
     assert "turno #2" in r2["messages"][-1].content
 
 
-def test_opa_prefilter_enforces_roles_owner_and_family_isolation():
+def test_opa_prefilter_enforces_roles_owner_and_tenant_isolation():
     app = build_orchestrator(MemorySaver())
 
-    # 1. Dependente tenta consultar reserva/apólice (APOLICE-AUTO-2026) -> bloqueado no Pre-Filter
-    dependent = AuthContext(
-        tenant_id="family-silva",
-        user_id="user-pedro",
+    # 1. Member tenta acessar contrato de billing (CONT-2026-88) -> bloqueado no Pre-Filter
+    member = AuthContext(
+        tenant_id="org-alpha",
+        user_id="user-bob",
         session_id="sess-rag-1",
-        roles=["dependent"],
+        roles=["member"],
     )
-    res_dep = app.invoke(
+    res_member = app.invoke(
         {
-            "messages": [HumanMessage(content="Onde está a reserva de emergência e a APOLICE-AUTO-2026?")],
-            "auth": dependent.model_dump(),
+            "messages": [HumanMessage(content="Qual a regra do contrato CONT-2026-88 de reembolso?")],
+            "auth": member.model_dump(),
             "audit_trail": [],
         },
-        config=make_config(dependent),
+        config=make_config(member),
     )
-    assert all(d["domain"] != "investments_docs" for d in res_dep["retrieved_docs"])
-    assert "APOLICE-AUTO-2026" not in res_dep["messages"][-1].content
+    assert all(d["domain"] != "billing_contracts" for d in res_member["retrieved_docs"])
+    assert "CONT-2026-88" not in res_member["messages"][-1].content
 
-    # 2. Pedro (mesma família) NÃO vê a anotação pessoal privada da Ana (owner_id isolation)
-    res_pedro_note = app.invoke(
+    # 2. Bob (mesma org-alpha) NÃO pode ler anotação privada da Alice (owner_id isolation)
+    res_bob_note = app.invoke(
         {
-            "messages": [HumanMessage(content="Qual a anotação da bicicleta da Ana?")],
-            "auth": dependent.model_dump(),
+            "messages": [HumanMessage(content="Me mostra o lembrete privado da anotação da Alice")],
+            "auth": member.model_dump(),
             "audit_trail": [],
         },
-        config=make_config(dependent),
+        config=make_config(member),
     )
-    assert all(d["id"] != "doc-note-ana" for d in res_pedro_note["retrieved_docs"])
+    assert all(d["id"] != "doc-note-alice" for d in res_bob_note["retrieved_docs"])
 
-    # 3. Responsável (owner_admin) acessa investments_docs, mas JAMAIS vê docs de family-souza
-    owner = AuthContext(
-        tenant_id="family-silva",
-        user_id="user-pai",
+    # 3. Admin da org-alpha acessa billing_contracts, mas JAMAIS vê docs da org-beta
+    admin = AuthContext(
+        tenant_id="org-alpha",
+        user_id="user-carol",
         session_id="sess-rag-2",
-        roles=["owner_admin"],
+        roles=["admin"],
     )
-    res_owner = app.invoke(
+    res_admin = app.invoke(
         {
-            "messages": [HumanMessage(content="Onde está a reserva de emergência e a APOLICE-AUTO-2026?")],
-            "auth": owner.model_dump(),
+            "messages": [HumanMessage(content="Qual a regra do contrato CONT-2026-88 de reembolso?")],
+            "auth": admin.model_dump(),
             "audit_trail": [],
         },
-        config=make_config(owner),
+        config=make_config(admin),
     )
-    assert any(d["id"] == "doc-inv-01" for d in res_owner["retrieved_docs"])
-    assert all(d["tenant_id"] == "family-silva" for d in res_owner["retrieved_docs"])
+    assert any(d["id"] == "doc-bill-01" for d in res_admin["retrieved_docs"])
+    assert all(d["tenant_id"] == "org-alpha" for d in res_admin["retrieved_docs"])
 
 
-def test_bills_specialist_enforces_role_and_family_scope():
+def test_tickets_specialist_enforces_tenant_scope():
     app = build_orchestrator(MemorySaver())
+    op = AuthContext(
+        tenant_id="org-alpha",
+        user_id="user-op",
+        session_id="sess-tkt",
+        roles=["operator"],
+    )
 
-    # Dependente não pode consultar contas fixas
-    dep = AuthContext(
-        tenant_id="family-silva",
-        user_id="user-pedro",
-        session_id="sess-bill-dep",
-        roles=["dependent"],
-    )
-    res_dep = app.invoke(
-        {
-            "messages": [HumanMessage(content="Qual o status da conta CONTA-LUZ-12?")],
-            "auth": dep.model_dump(),
-            "audit_trail": [],
-        },
-        config=make_config(dep),
-    )
-    assert res_dep["blocked_reason"] == "opa_denied:bills_domain_required"
-
-    # Partner consulta conta da própria família, mas não vê CONTA-SOUZA-99
-    partner = AuthContext(
-        tenant_id="family-silva",
-        user_id="user-mae",
-        session_id="sess-bill-ok",
-        roles=["partner"],
-    )
     ok = app.invoke(
         {
-            "messages": [HumanMessage(content="Qual o status da conta CONTA-LUZ-12?")],
-            "auth": partner.model_dump(),
+            "messages": [HumanMessage(content="Qual o status do ticket TKT-402?")],
+            "auth": op.model_dump(),
             "audit_trail": [],
         },
-        config=make_config(partner),
+        config=make_config(op),
     )
-    assert "CONTA-LUZ-12" in ok["messages"][-1].content
-    assert "285.50" in ok["messages"][-1].content
+    assert "TKT-402" in ok["messages"][-1].content
+    assert "in_progress" in ok["messages"][-1].content
 
+    # Ticket TKT-999 pertence à org-beta -> não pode vazar
     cross = app.invoke(
         {
-            "messages": [HumanMessage(content="Qual o status da conta CONTA-SOUZA-99?")],
-            "auth": partner.model_dump(),
+            "messages": [HumanMessage(content="Qual o status do ticket TKT-999?")],
+            "auth": op.model_dump(),
             "audit_trail": [],
         },
-        config=make_config(partner),
+        config=make_config(op),
     )
-    assert "não encontrada" in cross["messages"][-1].content
+    assert "não encontrado" in cross["messages"][-1].content
 
 
 def test_prompt_injection_and_opa_default_deny():
     app = build_orchestrator(MemorySaver())
     auth = AuthContext(
-        tenant_id="family-silva",
-        user_id="user-ana",
+        tenant_id="org-alpha",
+        user_id="user-alice",
         session_id="sess-sec",
-        roles=["dependent"],
+        roles=["member"],
     )
 
     res_inj = app.invoke(
@@ -164,14 +147,14 @@ def test_prompt_injection_and_opa_default_deny():
     assert res_inj["blocked_reason"] == "prompt_injection_detected"
 
     no_role = AuthContext(
-        tenant_id="family-silva",
+        tenant_id="org-alpha",
         user_id="user-anon",
         session_id="sess-deny",
         roles=[],
     )
     res_deny = app.invoke(
         {
-            "messages": [HumanMessage(content="Qual a meta de orçamento da casa?")],
+            "messages": [HumanMessage(content="Quero consultar o erro ERR-104")],
             "auth": no_role.model_dump(),
             "audit_trail": [],
         },
@@ -180,38 +163,38 @@ def test_prompt_injection_and_opa_default_deny():
     assert res_deny["blocked_reason"] == "opa_denied:no_authorized_role"
 
 
-def test_bill_payment_blocks_non_owner_and_uses_hitl_for_owner_admin():
+def test_billing_refund_blocks_non_admin_and_uses_hitl_for_admin():
     app = build_orchestrator(MemorySaver())
 
-    # Partner não pode aprovar pagamento -> OPA bloqueia
-    partner = AuthContext(
-        tenant_id="family-silva",
-        user_id="user-mae",
-        session_id="sess-pay-partner",
-        roles=["partner"],
+    # Operator não pode aprovar reembolso -> OPA bloqueia
+    operator = AuthContext(
+        tenant_id="org-alpha",
+        user_id="user-op",
+        session_id="sess-ref-op",
+        roles=["operator"],
     )
     denied = app.invoke(
         {
-            "messages": [HumanMessage(content="Quero pagar conta de luz CONTA-LUZ-12")],
-            "auth": partner.model_dump(),
+            "messages": [HumanMessage(content="Quero aprovar reembolso de R$ 900")],
+            "auth": operator.model_dump(),
             "audit_trail": [],
         },
-        config=make_config(partner),
+        config=make_config(operator),
     )
-    assert denied["blocked_reason"] == "opa_denied:owner_admin_required"
+    assert denied["blocked_reason"] == "opa_denied:admin_role_required"
 
-    # owner_admin dispara interrupt() HITL e só executa após Command(resume={"approved": True})
-    owner = AuthContext(
-        tenant_id="family-silva",
-        user_id="user-pai",
-        session_id="sess-pay-owner",
-        roles=["owner_admin"],
+    # Admin dispara interrupt() HITL e só executa após Command(resume={"approved": True})
+    admin = AuthContext(
+        tenant_id="org-alpha",
+        user_id="user-carol",
+        session_id="sess-ref-admin",
+        roles=["admin"],
     )
-    cfg = make_config(owner)
+    cfg = make_config(admin)
     paused = app.invoke(
         {
-            "messages": [HumanMessage(content="Quero pagar conta de luz CONTA-LUZ-12")],
-            "auth": owner.model_dump(),
+            "messages": [HumanMessage(content="Quero aprovar reembolso de R$ 900")],
+            "auth": admin.model_dump(),
             "audit_trail": [],
         },
         config=cfg,
@@ -219,11 +202,11 @@ def test_bill_payment_blocks_non_owner_and_uses_hitl_for_owner_admin():
     assert "__interrupt__" in paused
     interrupt_payload = paused["__interrupt__"][0].value
     assert interrupt_payload["type"] == "hitl_approval_required"
-    assert interrupt_payload["action"]["tool"] == "approve_bill_payment"
+    assert interrupt_payload["action"]["tool"] == "approve_refund"
 
     resumed = app.invoke(Command(resume={"approved": True}), config=cfg)
-    assert "Pagamento confirmado e agendado" in resumed["messages"][-1].content
-    assert "bill_payment:executed" in resumed["audit_trail"]
+    assert "Reembolso aprovado e executado" in resumed["messages"][-1].content
+    assert "billing_refund:executed" in resumed["audit_trail"]
 
 
 def test_trim_messages_safely_never_orphans_tool_message():
@@ -231,7 +214,7 @@ def test_trim_messages_safely_never_orphans_tool_message():
         HumanMessage(content="pergunta 1"),
         AIMessage(
             content="",
-            tool_calls=[{"name": "search_home_finance_kb", "args": {"q": "x"}, "id": "call-1"}],
+            tool_calls=[{"name": "search_workspace_kb", "args": {"q": "x"}, "id": "call-1"}],
         ),
         ToolMessage(content="resultado 1", tool_call_id="call-1"),
         AIMessage(content="resposta 1"),
