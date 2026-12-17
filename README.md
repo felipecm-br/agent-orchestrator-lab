@@ -2,7 +2,7 @@
 
 Repositório prático de **Engenharia de IA Generativa e Orquestração Multiagente**, cobrindo a evolução real de uma PoC serverless na AWS (`lambda_function.py`) para uma arquitetura de produção com **LangGraph**, **Controle de Memória Seguro**, **Guardrails**, **OPA (ABAC Multi-Tenant)**, **RAG com Pre-Filtering**, **Human-in-the-Loop (`interrupt`)** e **MCP (`MCPServer` SDK v2)**.
 
-> **Guia teórico, diagramas e Mock Interview (90s):** acompanhe o mini-curso interativo em [`agent-memory-architecture`](https://github.com/felipecm-br/agent-memory-architecture).
+> **Guia teórico, diagramas e Mock Interview (90s):** acompanhe o mini-curso interativo em [`agentic-architecture-guide`](https://github.com/felipecm-br/agentic-architecture-guide).
 
 ## Estrutura do Repositório
 
