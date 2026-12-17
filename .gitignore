@@ -3,6 +3,7 @@
 __pycache__/
 *.pyc
 .venv/
+.pytest_cache/
 package/
 
 # Environment and secrets
