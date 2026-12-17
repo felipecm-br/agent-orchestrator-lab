@@ -1,76 +1,47 @@
-# Agent Guidelines & Operational Instructions (`AGENTS.md`)
+# AGENTS.md — Agent Orchestrator Lab
 
-This repository contains a serverless, cost-optimized AI Agent built on AWS (Amazon Bedrock, AWS Lambda, Amazon DynamoDB, and Amazon API Gateway).
+Instruções canônicas para agentes e contribuidores trabalhando em **`agent-orchestrator-lab`**.
 
-Whenever you (the autonomous AI agent or contributor) work on this repository, you **MUST** strictly adhere to the standards, workflows, and rules described below.
-
----
-
-## 1. Golden Rule: Mandatory Commit on Change
-
-> [!IMPORTANT]
-> **Every single modification, bug fix, refactor, or feature implementation MUST be committed to Git.**
-> - Do not batch unrelated tasks without intermediate commits.
-> - Ensure tests/validations are performed before committing.
-> - Use conventional commit messages (e.g., `feat:`, `fix:`, `docs:`, `refactor:`, `chore:`).
+Este repositório reúne duas trilhas complementares:
+1. **`langgraph-lab/` (v2 — Core de Produção Local):** orquestração com **LangGraph**, controle de memória seguro, guardrails, policy gate **OPA/ABAC**, **Pre-Filtering** de RAG, **HITL (`interrupt`)** e servidor **MCP (`MCPServer` SDK v2)**.
+2. **Raiz (`lambda_function.py`, `ingest_kb.py`, `docs/` — v1 Serverless AWS):** agente serverless em produção/estudo na AWS (API Gateway + Cognito JWT + Lambda + Bedrock Converse + DynamoDB + S3 + Langfuse).
 
 ---
 
-## 2. Documentation Synchronization (`docs/`)
+## 1. Regras de Engenharia & Arquitetura
 
-Whenever changes are made to the architecture, infrastructure, flow, or code:
-1. Update [`docs/passo-a-passo.md`](./docs/passo-a-passo.md) with the exact technical commands and steps taken.
-2. Update [`docs/arquitetura-e-fluxo.md`](./docs/arquitetura-e-fluxo.md) to keep diagrams (Mermaid) and resource tables aligned with reality.
-3. Commit documentation updates alongside the code change.
-
----
-
-## 3. Architecture & Design Principles
-
-### 3.1. Cost Optimization ($0 Target / Free Tier First)
-- Keep foundational model costs minimal: default to **Amazon Nova Micro** (`amazon.nova-micro-v1:0`) or lightweight models.
-- Utilize Serverless components:
-  - **AWS Lambda:** Free tier eligible (1M invocations/month).
-  - **Amazon DynamoDB:** On-demand (`PAY_PER_REQUEST`) or provisioned within the 25 GB perpetual free tier.
-  - **Amazon API Gateway:** HTTP API v2 for ultra-low latency and 1M free requests/month.
-- Avoid persistent compute instances (EC2, ECS always-on) unless explicitly requested.
-
-### 3.2. Native Bedrock Converse API
-- Always prefer Bedrock's unified `converse` API (`bedrock-runtime`) over legacy vendor-specific payload structures (`invoke-model`).
-- Implement the **ReAct (Reason + Act)** pattern via native Tool Calling (`toolConfig`, `toolResult`, `stopReason == "tool_use"`).
-
-### 3.3. Memory & Session Isolation
-- Conversations must remain isolated and identified by `session_id`.
-- Maintain a sliding window (e.g., last 20 messages) when saving to DynamoDB to prevent unbounded token expansion and latency spikes.
+- **Arquitetura Hexagonal (Ports & Adapters):** manter a lógica de domínio e segurança desacoplada de transporte. Adapters de entrada (LangGraph, HTTP/Lambda, `MCPServer`) devem reutilizar as mesmas regras de domínio e autorização — **nunca** duplicar nem pular checagens de política.
+- **Segurança *Fail-Closed* por Padrão:**
+  - Nunca confiar em `tenant_id`, `user_id` ou `session_id` vindos soltos do body; derivar sempre do contexto autenticado (`AuthContext` / JWT claims).
+  - Toda decisão de política nasce `allow = False` (*default deny*).
+  - **Pre-Filtering obrigatório:** filtrar `tenant_id` e `allowed_domains` **antes** de qualquer ranking Top-K.
+  - **Tools `read` vs `write`:** toda ação mutating/crítica exige `interrupt()` (Human-in-the-Loop) + `idempotency_key`.
+  - **Indirect Prompt Injection:** tratar saídas de RAG, memória e APIs externas como dados não-confiáveis, nunca como instruções.
+  - **Zero PII em logs/traces/commits:** nunca commitar segredos, tokens, IDs sensíveis ou dados pessoais.
+- **Controle de Memória Seguro:**
+  - Isolar checkpoints por chave composta (`TENANT#<id>#USER#<id>#SESSION#<id>`).
+  - Nunca truncar histórico cegamente (`messages[-20:]`) no meio de um par `tool_calls`/`ToolMessage`; usar `trim_messages_safely()`.
+- **Custo Consciente ($0 First na AWS):** manter `langgraph-lab/` 100% executável e testável localmente sem chamadas pagas; na trilha AWS (`lambda_function.py`), manter modelos econômicos (ex.: Amazon Nova Micro) e Free Tier.
 
 ---
 
-## 4. Code & Deployment Workflow
+## 2. Comandos de Validação Obrigatórios
 
-### 4.1. Local Testing & Verification
-- Use [`test_agent.sh`](./test_agent.sh) to test HTTP interactions and memory preservation:
-  ```bash
-  ./test_agent.sh "<session-id>" "<prompt>"
-  ```
-- Validate both single-turn tool invocation and multi-turn contextual memory before deploying updates.
+Antes de qualquer commit em `langgraph-lab/`:
 
-### 4.2. Lambda Deployment Routine
-When updating [`lambda_function.py`](./lambda_function.py):
-1. Package the code:
-   ```bash
-   zip -q function.zip lambda_function.py
-   ```
-2. Update the Lambda function code:
-   ```bash
-   aws lambda update-function-code \
-     --function-name weather-agent-demo \
-     --zip-file fileb://function.zip \
-     --region us-east-1
-   ```
-3. Test against the live API Gateway endpoint:
-   `https://<API_GATEWAY_ID>.execute-api.us-east-1.amazonaws.com/chat`
-4. Commit the changes:
-   ```bash
-   git add <modified-files>
-   git commit -m "<type>: <brief description>"
-   ```
+```bash
+cd langgraph-lab
+uv run pytest -v
+```
+
+Na trilha serverless AWS (`lambda_function.py`), validar sintaxe e testar o endpoint via `./test_agent.sh "<session-id>" "<prompt>"` quando houver deploy ativo.
+
+---
+
+## 3. Workflow Git & Documentação
+
+- **Commits obrigatórios e atômicos:** toda mudança validada deve ser commitada com **Conventional Commits** (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`).
+- **Sincronização de documentação:**
+  - Mudanças em `langgraph-lab/` devem manter `README.md` e `langgraph-lab/README.md` atualizados.
+  - Mudanças na stack serverless AWS devem atualizar `docs/arquitetura-e-fluxo.md` e `docs/passo-a-passo.md`.
+- **Higiene de repositório:** nunca commitar `.venv/`, `.pytest_cache/`, `__pycache__/`, `.env*`, `*.zip` ou artefatos temporários.
