@@ -31,6 +31,7 @@ Antes de qualquer commit em `langgraph-lab/`:
 
 ```bash
 cd langgraph-lab
+uv run ruff check .
 uv run pytest -v
 ```
 

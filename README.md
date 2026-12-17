@@ -8,11 +8,15 @@ Repositório prático de **Engenharia de IA Generativa e Orquestração Multiage
 
 ```text
 agent-orchestrator-lab/
-├── langgraph-lab/               # v2 (Local, zero custo AWS, 100% testado com pytest)
-│   ├── orchestrator.py          # StateGraph + Checkpointer + Guardrails + OPA + Pre-Filter + HITL
-│   ├── mcp_server.py            # Inbound Adapter MCP (SDK Python v2 - MCPServer)
-│   ├── test_orchestrator.py     # Testes de PII, OPA, Pre-Filter, Trimming Seguro e HITL
-│   ├── test_mcp_server.py       # Testes de tools/list, input_schema, call_tool, resource e prompt
+├── langgraph-lab/               # v2 Modular (Local, zero custo AWS, ruff + pytest)
+│   ├── acme_hub/
+│   │   ├── models.py            # Contratos tipados (AuthContext JWT, PolicyDecision, AgentState)
+│   │   ├── security.py          # Guardrails (PII + Injection) + Policy Gate fail-closed
+│   │   ├── memory.py            # trim_messages_safely() (protege pares tool_calls/ToolMessage)
+│   │   ├── domain.py            # Domínio hexagonal (Pre-Filter RAG + Tickets por tenant)
+│   │   ├── graph.py             # Inbound Adapter LangGraph (3 especialistas + Checkpointer + HITL)
+│   │   └── mcp_server.py        # Inbound Adapter MCP (SDK Python v2 - MCPServer)
+│   ├── tests/                   # 8 testes automatizados (pytest)
 │   └── pyproject.toml
 ├── lambda_function.py           # v1 Serverless AWS (Bedrock Nova Micro + Titan + DynamoDB + S3 + Langfuse)
 ├── ingest_kb.py                 # Pipeline de geração de embeddings (Titan v2) e upload no S3
@@ -27,6 +31,7 @@ Requisitos: Python 3.11+ e [`uv`](https://docs.astral.sh/uv/). Não exige creden
 
 ```bash
 cd langgraph-lab
+uv run ruff check .
 uv run pytest -v
 ```
 
@@ -34,7 +39,7 @@ Para executar o servidor MCP localmente via `stdio`:
 
 ```bash
 cd langgraph-lab
-uv run python mcp_server.py
+uv run python -m acme_hub.mcp_server
 ```
 
 ## Pilares Demonstrados na Prática
