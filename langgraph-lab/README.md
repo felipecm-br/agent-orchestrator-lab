@@ -1,13 +1,21 @@
-# LangGraph & MCP Lab (`langgraph-lab/`)
+# Acme Hub — LangGraph & MCP Lab (`langgraph-lab/`)
 
-Laboratório local (100% gratuito, sem chamadas pagas de AWS/LLM) que evolui o loop ReAct manual de `../lambda_function.py` para padrões de produção com **LangGraph** e **MCP (Model Context Protocol — SDK Python v2)**.
+Case genérico de **Multi-Tenant SaaS Workspace (Helpdesk & Operações)** 100% executável localmente (sem chamadas pagas de AWS/LLM) demonstrando **LangGraph** + **MCP SDK Python v2** + **OPA/ABAC** + **HITL**.
+
+## Domínio & Matriz de Acesso (Acme Hub)
+
+- **Isolamento Multi-Tenant:** `org-alpha` × `org-beta`.
+- **Papéis (`roles` no JWT):**
+  - `member` → `public_docs`, `user_notes` (somente `owner_id == user_id`)
+  - `operator` → `public_docs`, `ops_playbooks`, `user_notes`
+  - `admin` → `public_docs`, `ops_playbooks`, `billing_contracts`, `user_notes` + aprovação de `approve_refund` (HITL)
+- **3 Especialistas no Grafo:** `docs_rag` (`read`), `tickets` (`read` isolado por tenant), `billing_refund` (`write` crítico com `admin` + `interrupt()` + `idempotency_key`).
 
 ## Arquivos
 
-- `orchestrator.py` — `StateGraph` tipado (`AgentState` + `add_messages`), Checkpointer isolado por `thread_id` multi-tenant, Input Guardrail (PII + prompt injection), Policy Gate OPA fail-closed, `trim_messages_safely()`, `search_kb_with_prefilter()` e HITL (`interrupt()` + `Command(resume=...)`).
-- `mcp_server.py` — `MCPServer` (SDK v2) como *Inbound Adapter* hexagonal reutilizando `search_kb_with_prefilter()`, expondo `@mcp.tool()`, `@mcp.resource()` e `@mcp.prompt()` (suporta `stdio` local e `streamable-http` na AWS).
-- `test_orchestrator.py` — 5 testes cobrindo PII redaction, checkpointer multi-turno, isolamento OPA/Pre-Filter, prompt injection, HITL `interrupt`/`Command(resume)` e trimming seguro.
-- `test_mcp_server.py` — 2 testes validando `list_tools()`, `input_schema`, `call_tool()` com Pre-Filter, `list_resources()` e `list_prompts()`.
+- `orchestrator.py` — `StateGraph` tipado (`AgentState` + `add_messages`), Checkpointer isolado por `thread_id`, Input Guardrail (PII + prompt injection), Policy Gate OPA fail-closed, `trim_messages_safely()`, `search_kb_with_prefilter()` e HITL (`interrupt()` + `Command(resume=...)`).
+- `mcp_server.py` — `MCPServer` (SDK v2) como *Inbound Adapter* hexagonal expondo `search_workspace_kb`, `get_ticket_status`, `policy://acme-hub/guardrails` e `safe_rag_answer_prompt`.
+- `test_orchestrator.py` & `test_mcp_server.py` — 8 testes automatizados validando isolamento por tenant, papel, `owner_id`, PII, HITL, trimming seguro e protocolo MCP.
 
 ## Como rodar
 

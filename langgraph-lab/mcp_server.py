@@ -1,36 +1,34 @@
-"""Servidor MCP mínimo com MCPServer (SDK Python v2 — JSON-RPC 2.0 sobre stdio ou Streamable HTTP).
+"""Servidor MCP do Acme Hub com MCPServer (SDK Python v2 — JSON-RPC 2.0).
 
-Demonstra na prática as 3 primitivas do Model Context Protocol:
-  - @mcp.tool()     -> ações acionadas pelo modelo (com JSON Schema via type hints/Pydantic)
-  - @mcp.resource() -> dados somente leitura expostos por URI
-  - @mcp.prompt()   -> template reutilizável exposto pelo servidor
-
-Nota de arquitetura (Hexagonal):
-  O MCP Server é apenas um *Inbound Adapter* — ele reutiliza a mesma função de domínio
-  (`search_kb_with_prefilter`) usada pelo grafo LangGraph em `orchestrator.py`, exigindo
-  sempre `tenant_id` e `allowed_domains` já autorizados pelo OPA/JWT no Orquestrador.
+Demonstra as 3 primitivas do Model Context Protocol sobre o mesmo domínio
+hexagonal usado pelo grafo LangGraph em `orchestrator.py`:
+  - @mcp.tool()     -> `search_workspace_kb` e `get_ticket_status` (read-only)
+  - @mcp.resource() -> `policy://acme-hub/guardrails` (somente leitura por URI)
+  - @mcp.prompt()   -> `safe_rag_answer_prompt` (template contra Indirect Prompt Injection)
 """
 
 from __future__ import annotations
 
 from mcp.server.mcpserver import MCPServer
 
-from orchestrator import search_kb_with_prefilter
+from orchestrator import get_ticket_scoped, search_kb_with_prefilter
 
-mcp = MCPServer("agent-orchestrator-mcp")
+mcp = MCPServer("acme-hub-mcp")
 
 
 @mcp.tool()
-def search_company_kb(
+def search_workspace_kb(
     query: str,
     tenant_id: str,
+    user_id: str,
     allowed_domains: list[str],
     top_k: int = 2,
 ) -> dict:
-    """[read-only] Busca na base de conhecimento aplicando Pre-Filter (tenant_id + allowed_domains) antes do Top-K."""
+    """[read-only] Busca na base de conhecimento do Acme Hub com Pre-Filter (tenant_id + allowed_domains + owner_id) antes do Top-K."""
     docs = search_kb_with_prefilter(
         query=query,
         tenant_id=tenant_id,
+        user_id=user_id,
         allowed_domains=allowed_domains,
         top_k=top_k,
     )
@@ -42,13 +40,22 @@ def search_company_kb(
     }
 
 
-@mcp.resource("policy://guardrails/summary")
+@mcp.tool()
+def get_ticket_status(ticket_id: str, tenant_id: str) -> dict:
+    """[read-only] Consulta o status de um ticket isolado pelo tenant_id do JWT."""
+    ticket = get_ticket_scoped(ticket_id=ticket_id, tenant_id=tenant_id)
+    if not ticket:
+        return {"found": False, "ticket_id": ticket_id, "tenant_id": tenant_id}
+    return {"found": True, "ticket": ticket}
+
+
+@mcp.resource("policy://acme-hub/guardrails")
 def guardrails_policy_resource() -> str:
-    """Expõe o resumo da política de segurança como Resource somente leitura."""
+    """Expõe o resumo da política de segurança do Acme Hub como Resource somente leitura."""
     return (
-        "Defense-in-Depth: (1) Input PII redaction + prompt injection; "
-        "(2) OPA fail-closed + Pre-Filter antes do Top-K; "
-        "(3) Tools write exigem HITL interrupt() + idempotency_key."
+        "Acme Hub Defense-in-Depth: (1) Input PII redaction + prompt injection; "
+        "(2) OPA fail-closed (member/operator/admin) + Pre-Filter por tenant_id/domain/owner_id; "
+        "(3) Tools write críticas exigem role admin + HITL interrupt() + idempotency_key."
     )
 
 
