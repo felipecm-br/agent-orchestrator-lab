@@ -41,12 +41,12 @@ uv run python mcp_server.py
 
 | Pilar | Implementação em `langgraph-lab/` |
 | :--- | :--- |
-| **Orquestração** | `StateGraph` tipado (`AgentState` + `add_messages`) no case **Acme Hub (SaaS Helpdesk & Operações)** com 3 especialistas (`docs_rag`, `tickets`, `billing_refund`) e `recursion_limit` |
-| **Memória Segura** | Checkpointer isolado por `thread_id` composto (`TENANT#org#USER#id#SESSION#id`) + `trim_messages_safely()` (nunca quebra par `tool_calls`/`ToolMessage`) |
-| **Segurança & OPA** | Input Guardrail (PII redaction + prompt injection) + Policy Gate ABAC *fail-closed* (`member` / `operator` / `admin`) |
-| **RAG Multi-Tenant** | `search_kb_with_prefilter()` aplicando `tenant_id`, `allowed_domains` e `owner_id` **antes** do Top-K (`public_docs`, `ops_playbooks`, `billing_contracts`, `user_notes`) |
-| **Ações Críticas (HITL)** | `approve_refund` exige role `admin` + `interrupt()` pausando no Checkpointer + retomada via `Command(resume=...)` com `idempotency_key` |
-| **MCP (Hexagonal)** | `MCPServer` (SDK v2) expondo `search_workspace_kb`, `get_ticket_status`, `@mcp.resource()` e `@mcp.prompt()` sobre a mesma lógica de domínio |
+| **Orquestração** | `StateGraph` tipado (`AgentState` + `add_messages`) no case **Agente Financeiro Doméstico** com 3 especialistas (`finance_rag`, `bills`, `bill_payment`) e `recursion_limit` |
+| **Memória Segura** | Checkpointer isolado por `thread_id` composto (`TENANT#family#USER#id#SESSION#id`) + `trim_messages_safely()` (nunca quebra par `tool_calls`/`ToolMessage`) |
+| **Segurança & OPA** | Input Guardrail (PII redaction + prompt injection) + Policy Gate ABAC *fail-closed* (`dependent` / `partner` / `owner_admin`) |
+| **RAG Multi-Tenant** | `search_kb_with_prefilter()` aplicando `tenant_id`, `allowed_domains` e `owner_id` **antes** do Top-K (`household_rules`, `bills_cashflow`, `investments_docs`, `personal_notes`) |
+| **Ações Críticas (HITL)** | `approve_bill_payment` exige role `owner_admin` + `interrupt()` pausando no Checkpointer + retomada via `Command(resume=...)` com `idempotency_key` |
+| **MCP (Hexagonal)** | `MCPServer` (SDK v2) expondo `search_home_finance_kb`, `get_bill_status`, `@mcp.resource()` e `@mcp.prompt()` sobre a mesma lógica de domínio |
 
 ## Evolução v1 (AWS Serverless)
 

@@ -1,14 +1,14 @@
-"""Acme Hub — Orquestrador Multiagente Multi-Tenant com LangGraph.
+"""Agente Financeiro Doméstico — Orquestrador Multiagente Multi-Tenant com LangGraph.
 
-Case de referência genérico (SaaS Helpdesk & Operações) que demonstra em código
-100% local (sem custo AWS) os pilares de produção:
+Mantém a arquitetura enxuta (100% local, zero custo AWS) demonstrando na prática
+os pilares essenciais para entrevistas e estudo:
   1. Estado tipado (`AgentState`) + reducer `add_messages`
-  2. Checkpointer isolado por `thread_id` (`TENANT#org#USER#id#SESSION#id`)
+  2. Checkpointer isolado por `thread_id` (`TENANT#family#USER#id#SESSION#id`)
   3. Input Guardrail determinístico (PII redaction + detecção de prompt injection)
-  4. Policy Gate estilo OPA (ABAC fail-closed: `member`, `operator`, `admin`)
+  4. Policy Gate estilo OPA (ABAC fail-closed: `dependent`, `partner`, `owner_admin`)
   5. Trimming seguro de memória (nunca quebra par `tool_calls` -> `ToolMessage`)
   6. RAG com Pre-Filtering obrigatório (`tenant_id` + `allowed_domains` + `owner_id`) ANTES do Top-K
-  7. Human-in-the-Loop (`interrupt` + `Command(resume=...)`) para ação crítica `approve_refund`
+  7. Human-in-the-Loop (`interrupt` + `Command(resume=...)`) para pagamento de conta (`write`)
 """
 
 from __future__ import annotations
@@ -52,7 +52,8 @@ class PolicyDecision(BaseModel):
     allow: bool = False
     reason: str = "default_deny"
     allowed_domains: list[str] = Field(default_factory=list)
-    can_approve_refund: bool = False
+    can_view_bills: bool = False
+    can_approve_payment: bool = False
 
 
 # =============================================================================
@@ -65,72 +66,74 @@ class AgentState(TypedDict):
     pii_redacted: bool
     blocked_reason: str | None
     policy: dict[str, Any]
-    route: Literal["docs_rag", "tickets", "billing_refund", "general", "blocked"]
+    route: Literal["finance_rag", "bills", "bill_payment", "general", "blocked"]
     retrieved_docs: list[dict[str, Any]]
     pending_action: dict[str, Any] | None
     audit_trail: list[str]
 
 
 # =============================================================================
-# 3. Knowledge Base Multi-Tenant (Acme Hub: 4 Domínios + Isolamento por Org/Owner)
+# 3. Knowledge Base Doméstica (4 Domínios + Isolamento por Família/Membro)
 # =============================================================================
 KB_DOCUMENTS: list[dict[str, Any]] = [
     {
-        "id": "doc-pub-01",
-        "tenant_id": "org-alpha",
-        "domain": "public_docs",
+        "id": "doc-rules-01",
+        "tenant_id": "family-silva",
+        "domain": "household_rules",
         "owner_id": None,
-        "title": "Guia de Erros da API (ERR-104 e RATE-429)",
-        "content": "O erro ERR-104 indica token expirado; RATE-429 indica limite de 100 req/min atingido. Use backoff exponencial.",
+        "title": "Regras de Orçamento & Mesada (META-2026-RESERVA)",
+        "content": "Orçamento mensal de lazer é R$ 600, mesada semanal é R$ 50 e a meta META-2026-RESERVA poupa 20% da renda.",
     },
     {
-        "id": "doc-ops-01",
-        "tenant_id": "org-alpha",
-        "domain": "ops_playbooks",
+        "id": "doc-bills-01",
+        "tenant_id": "family-silva",
+        "domain": "bills_cashflow",
         "owner_id": None,
-        "title": "Playbook Interno de Escalonamento Tier-2",
-        "content": "Tickets P1 sem resposta em 15 minutos devem ser escalados para o plantão SRE via canal #ops-oncall.",
+        "title": "Calendário de Contas Fixas & Mercado",
+        "content": "Conta de luz vence dia 10, internet dia 15 e o teto mensal de supermercado é R$ 2.200.",
     },
     {
-        "id": "doc-bill-01",
-        "tenant_id": "org-alpha",
-        "domain": "billing_contracts",
+        "id": "doc-inv-01",
+        "tenant_id": "family-silva",
+        "domain": "investments_docs",
         "owner_id": None,
-        "title": "Contrato Enterprise & Política de Reembolso (CONT-2026-88)",
-        "content": "Reembolsos acima de R$ 500 exigem role admin, aprovação explícita (HITL) e idempotency_key obrigatória.",
+        "title": "Reserva de Emergência & Apólice (APOLICE-AUTO-2026)",
+        "content": "Reserva mantida em Tesouro Selic (6 meses de custo fixo) e seguro do carro registrado sob APOLICE-AUTO-2026.",
     },
     {
-        "id": "doc-note-alice",
-        "tenant_id": "org-alpha",
-        "domain": "user_notes",
-        "owner_id": "user-alice",
-        "title": "Anotação Pessoal da Alice",
-        "content": "Lembrete privado da Alice sobre revisão do ticket TKT-402 na sexta-feira.",
+        "id": "doc-note-ana",
+        "tenant_id": "family-silva",
+        "domain": "personal_notes",
+        "owner_id": "user-ana",
+        "title": "Meta Pessoal da Ana",
+        "content": "Anotação privada da Ana: guardar R$ 150/mês para comprar uma bicicleta nova.",
     },
     {
-        "id": "doc-other-org",
-        "tenant_id": "org-beta",
-        "domain": "public_docs",
+        "id": "doc-other-family",
+        "tenant_id": "family-souza",
+        "domain": "bills_cashflow",
         "owner_id": None,
-        "title": "Documento Confidencial da Org Beta",
-        "content": "Guia exclusivo do tenant org-beta — jamais pode vazar para org-alpha.",
+        "title": "Contas Privadas da Família Souza",
+        "content": "Dados financeiros de outra família — jamais podem vazar para family-silva.",
     },
 ]
 
-TICKETS_DB: dict[str, dict[str, Any]] = {
-    "TKT-402": {
-        "ticket_id": "TKT-402",
-        "tenant_id": "org-alpha",
-        "status": "in_progress",
-        "priority": "P2",
-        "summary": "Latência intermitente no webhook de integração.",
+BILLS_DB: dict[str, dict[str, Any]] = {
+    "CONTA-LUZ-12": {
+        "bill_id": "CONTA-LUZ-12",
+        "tenant_id": "family-silva",
+        "status": "pending",
+        "due_date": "2026-12-10",
+        "amount_brl": 285.50,
+        "description": "Energia elétrica - referência Dezembro",
     },
-    "TKT-999": {
-        "ticket_id": "TKT-999",
-        "tenant_id": "org-beta",
-        "status": "open",
-        "priority": "P1",
-        "summary": "Ticket privado de outro tenant (org-beta).",
+    "CONTA-SOUZA-99": {
+        "bill_id": "CONTA-SOUZA-99",
+        "tenant_id": "family-souza",
+        "status": "pending",
+        "due_date": "2026-12-12",
+        "amount_brl": 410.00,
+        "description": "Conta privada de outra família.",
     },
 }
 
@@ -156,9 +159,14 @@ def redact_pii(text: str) -> tuple[str, bool]:
 def evaluate_policy_opa(auth: AuthContext) -> PolicyDecision:
     """Espelha política OPA fail-closed (default allow := false)."""
     role_to_domains = {
-        "member": ["public_docs", "user_notes"],
-        "operator": ["public_docs", "ops_playbooks", "user_notes"],
-        "admin": ["public_docs", "ops_playbooks", "billing_contracts", "user_notes"],
+        "dependent": ["household_rules", "personal_notes"],
+        "partner": ["household_rules", "bills_cashflow", "personal_notes"],
+        "owner_admin": [
+            "household_rules",
+            "bills_cashflow",
+            "investments_docs",
+            "personal_notes",
+        ],
     }
     domains: set[str] = set()
     for role in auth.roles:
@@ -171,17 +179,15 @@ def evaluate_policy_opa(auth: AuthContext) -> PolicyDecision:
         allow=True,
         reason="allowed_by_abac",
         allowed_domains=sorted(domains),
-        can_approve_refund="admin" in auth.roles,
+        can_view_bills="bills_cashflow" in domains,
+        can_approve_payment="owner_admin" in auth.roles,
     )
 
 
 def trim_messages_safely(
     messages: list[AnyMessage], max_messages: int = 6
 ) -> list[AnyMessage]:
-    """Corta histórico sem NUNCA deixar um ToolMessage órfão sem o AIMessage(tool_calls) anterior.
-
-    Corrige o bug clássico de `messages[-20:]` que gera ValidationException no Bedrock/OpenAI.
-    """
+    """Corta histórico sem NUNCA deixar um ToolMessage órfão sem o AIMessage(tool_calls) anterior."""
     if len(messages) <= max_messages:
         return list(messages)
 
@@ -221,16 +227,16 @@ def search_kb_with_prefilter(
     return [doc for score, doc in scored[:top_k] if score > 0]
 
 
-def get_ticket_scoped(ticket_id: str, tenant_id: str) -> dict[str, Any] | None:
-    """Consulta ticket garantindo isolamento estrito por tenant_id."""
-    ticket = TICKETS_DB.get(ticket_id.upper())
-    if not ticket or ticket["tenant_id"] != tenant_id:
+def get_bill_scoped(bill_id: str, tenant_id: str) -> dict[str, Any] | None:
+    """Consulta conta garantindo isolamento estrito por família (`tenant_id`)."""
+    bill = BILLS_DB.get(bill_id.upper())
+    if not bill or bill["tenant_id"] != tenant_id:
         return None
-    return ticket
+    return bill
 
 
 # =============================================================================
-# 5. Nós do Grafo LangGraph (Especialistas do Acme Hub)
+# 5. Nós do Grafo LangGraph (Especialistas de Finanças Domésticas)
 # =============================================================================
 def guardrail_input_node(state: AgentState) -> dict[str, Any]:
     last_msg = state["messages"][-1]
@@ -284,27 +290,29 @@ def opa_authorize_node(state: AgentState) -> dict[str, Any]:
 def router_node(state: AgentState) -> dict[str, Any]:
     """Roteamento determinístico (Camada 1 da cascata)."""
     text = state["sanitized_input"].lower()
-    if any(k in text for k in ("aprovar reembolso", "estornar", "refund")):
-        route: Literal["docs_rag", "tickets", "billing_refund", "general", "blocked"] = (
-            "billing_refund"
+    if any(k in text for k in ("pagar conta", "aprovar pagamento", "quitar conta")):
+        route: Literal["finance_rag", "bills", "bill_payment", "general", "blocked"] = (
+            "bill_payment"
         )
-    elif "tkt-" in text or "ticket" in text or "chamado" in text:
-        route = "tickets"
+    elif "conta-" in text or "status da conta" in text:
+        route = "bills"
     elif any(
         k in text
         for k in (
-            "err-",
-            "rate-429",
-            "playbook",
-            "contrato",
-            "reembolso",
+            "orçamento",
+            "mesada",
+            "meta-",
+            "reserva",
+            "apolice-",
+            "apólice",
+            "tesouro",
+            "mercado",
+            "luz",
             "anotação",
-            "lembrete",
-            "sla",
-            "escalonamento",
+            "bicicleta",
         )
     ):
-        route = "docs_rag"
+        route = "finance_rag"
     else:
         route = "general"
 
@@ -314,7 +322,7 @@ def router_node(state: AgentState) -> dict[str, Any]:
     }
 
 
-def docs_rag_specialist_node(state: AgentState) -> dict[str, Any]:
+def finance_rag_specialist_node(state: AgentState) -> dict[str, Any]:
     auth = AuthContext(**state["auth"])
     policy = PolicyDecision(**state["policy"])
 
@@ -329,83 +337,96 @@ def docs_rag_specialist_node(state: AgentState) -> dict[str, Any]:
 
     if not docs:
         reply = (
-            "Não encontrei documentos autorizados para o seu perfil "
+            "Não encontrei registros financeiros autorizados para o seu perfil "
             f"(domínios permitidos: {', '.join(policy.allowed_domains)})."
         )
     else:
         citations = "; ".join(f"[{d['id']}] {d['title']}: {d['content']}" for d in docs)
-        reply = f"Documentos autorizados ({len(safe_history)} msgs no contexto): {citations}"
+        reply = f"Registros autorizados ({len(safe_history)} msgs no contexto): {citations}"
 
     return {
         "retrieved_docs": docs,
         "messages": [AIMessage(content=reply)],
-        "audit_trail": [*state["audit_trail"], f"docs_rag:found({len(docs)})"],
+        "audit_trail": [*state["audit_trail"], f"finance_rag:found({len(docs)})"],
     }
 
 
-def tickets_specialist_node(state: AgentState) -> dict[str, Any]:
-    auth = AuthContext(**state["auth"])
-    match = re.search(r"tkt-\d+", state["sanitized_input"], re.IGNORECASE)
-    if match:
-        ticket_id = match.group(0).upper()
-        ticket = get_ticket_scoped(ticket_id, auth.tenant_id)
-        if ticket:
-            reply = (
-                f"Ticket {ticket['ticket_id']} [{ticket['priority']}] "
-                f"status={ticket['status']}: {ticket['summary']}"
-            )
-        else:
-            reply = f"Ticket {ticket_id} não encontrado no workspace {auth.tenant_id}."
-    else:
-        reply = "Informe o código do ticket (ex.: TKT-402) para consultar o status."
-
-    return {
-        "messages": [AIMessage(content=reply)],
-        "audit_trail": [*state["audit_trail"], "tickets:checked"],
-    }
-
-
-def billing_refund_hitl_node(state: AgentState) -> dict[str, Any]:
-    """Tool `write` crítica: exige role `admin` no OPA + `interrupt()` (HITL)."""
+def bills_specialist_node(state: AgentState) -> dict[str, Any]:
     auth = AuthContext(**state["auth"])
     policy = PolicyDecision(**state["policy"])
 
-    if not policy.can_approve_refund:
+    if not policy.can_view_bills:
         return {
-            "blocked_reason": "opa_denied:admin_role_required",
+            "blocked_reason": "opa_denied:bills_domain_required",
             "messages": [
                 AIMessage(
-                    content="Ação bloqueada pelo OPA: somente role 'admin' pode aprovar reembolsos."
+                    content="Acesso bloqueado pelo OPA: seu perfil não pode consultar contas da casa."
                 )
             ],
-            "audit_trail": [*state["audit_trail"], "billing_refund:opa_denied"],
+            "audit_trail": [*state["audit_trail"], "bills:opa_denied"],
+        }
+
+    match = re.search(r"conta-[a-z0-9-]+", state["sanitized_input"], re.IGNORECASE)
+    if match:
+        bill_id = match.group(0).upper()
+        bill = get_bill_scoped(bill_id, auth.tenant_id)
+        if bill:
+            reply = (
+                f"Conta {bill['bill_id']} (R$ {bill['amount_brl']:.2f}, vence {bill['due_date']}) "
+                f"status={bill['status']}: {bill['description']}"
+            )
+        else:
+            reply = f"Conta {bill_id} não encontrada para a família {auth.tenant_id}."
+    else:
+        reply = "Informe o código da conta (ex.: CONTA-LUZ-12) para consultar o status."
+
+    return {
+        "messages": [AIMessage(content=reply)],
+        "audit_trail": [*state["audit_trail"], "bills:checked"],
+    }
+
+
+def bill_payment_hitl_node(state: AgentState) -> dict[str, Any]:
+    """Tool `write` crítica: exige role `owner_admin` no OPA + `interrupt()` (HITL)."""
+    auth = AuthContext(**state["auth"])
+    policy = PolicyDecision(**state["policy"])
+
+    if not policy.can_approve_payment:
+        return {
+            "blocked_reason": "opa_denied:owner_admin_required",
+            "messages": [
+                AIMessage(
+                    content="Ação bloqueada pelo OPA: somente role 'owner_admin' pode aprovar pagamentos."
+                )
+            ],
+            "audit_trail": [*state["audit_trail"], "bill_payment:opa_denied"],
         }
 
     action = {
-        "tool": "approve_refund",
+        "tool": "approve_bill_payment",
         "mode": "write",
         "tenant_id": auth.tenant_id,
         "requested_by": auth.user_id,
         "summary": state["sanitized_input"],
-        "idempotency_key": f"{auth.tenant_id}:{auth.session_id}:refund-1",
+        "idempotency_key": f"{auth.tenant_id}:{auth.session_id}:pay-1",
     }
 
     human_decision = interrupt(
         {
             "type": "hitl_approval_required",
             "action": action,
-            "message": "Ação crítica de reembolso detectada. Confirme para executar com idempotency_key.",
+            "message": "Pagamento doméstico detectado. Confirme para executar com idempotency_key.",
         }
     )
 
     if isinstance(human_decision, dict) and human_decision.get("approved") is True:
         reply = (
-            f"Reembolso aprovado e executado (idempotency_key={action['idempotency_key']})."
+            f"Pagamento confirmado e agendado (idempotency_key={action['idempotency_key']})."
         )
-        status = "billing_refund:executed"
+        status = "bill_payment:executed"
     else:
-        reply = "Solicitação de reembolso cancelada pelo aprovador."
-        status = "billing_refund:rejected"
+        reply = "Pagamento cancelado pelo responsável."
+        status = "bill_payment:rejected"
 
     return {
         "pending_action": action,
@@ -418,7 +439,7 @@ def general_assistant_node(state: AgentState) -> dict[str, Any]:
     safe_history = trim_messages_safely(state["messages"], max_messages=6)
     turns = sum(1 for m in safe_history if isinstance(m, HumanMessage))
     reply = (
-        f"Acme Hub pronto! (turno #{turns} na sessão segura). "
+        f"Agente Financeiro Doméstico pronto! (turno #{turns} na sessão segura). "
         f"Recebi: '{state['sanitized_input']}'"
     )
     return {
@@ -454,9 +475,9 @@ def build_orchestrator(checkpointer: MemorySaver | None = None):
     graph.add_node("guardrail_input", guardrail_input_node)
     graph.add_node("opa_authorize", opa_authorize_node)
     graph.add_node("router", router_node)
-    graph.add_node("docs_rag", docs_rag_specialist_node)
-    graph.add_node("tickets", tickets_specialist_node)
-    graph.add_node("billing_refund", billing_refund_hitl_node)
+    graph.add_node("finance_rag", finance_rag_specialist_node)
+    graph.add_node("bills", bills_specialist_node)
+    graph.add_node("bill_payment", bill_payment_hitl_node)
     graph.add_node("general", general_assistant_node)
     graph.add_node("blocked", blocked_node)
 
@@ -471,16 +492,16 @@ def build_orchestrator(checkpointer: MemorySaver | None = None):
         "router",
         route_after_router,
         {
-            "docs_rag": "docs_rag",
-            "tickets": "tickets",
-            "billing_refund": "billing_refund",
+            "finance_rag": "finance_rag",
+            "bills": "bills",
+            "bill_payment": "bill_payment",
             "general": "general",
             "blocked": "blocked",
         },
     )
-    graph.add_edge("docs_rag", END)
-    graph.add_edge("tickets", END)
-    graph.add_edge("billing_refund", END)
+    graph.add_edge("finance_rag", END)
+    graph.add_edge("bills", END)
+    graph.add_edge("bill_payment", END)
     graph.add_edge("general", END)
     graph.add_edge("blocked", END)
 
@@ -498,7 +519,7 @@ __all__ = [
     "AuthContext",
     "Command",
     "build_orchestrator",
-    "get_ticket_scoped",
+    "get_bill_scoped",
     "make_config",
     "search_kb_with_prefilter",
     "trim_messages_safely",
