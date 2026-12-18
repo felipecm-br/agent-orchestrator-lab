@@ -31,13 +31,28 @@ from acme_hub.ports import TraceEvent
 from acme_hub.telemetry import extract_or_create_trace_id
 
 NODE_FILE_MAP: dict[str, tuple[str, str]] = {
-    "guardrail_input": ("acme_hub/adapters/{mode}.py", "evaluate_input()"),
-    "policy_gate": ("acme_hub/security.py", "evaluate_policy()"),
+    "guardrail_input": (
+        "acme_hub/graph.py → adapters/{mode}.py",
+        "guardrail_input_node() → evaluate_input()",
+    ),
+    "policy_gate": (
+        "acme_hub/graph.py → security.py",
+        "policy_gate_node() → evaluate_policy()",
+    ),
     "router": ("acme_hub/graph.py", "router_node()"),
-    "docs_rag": ("acme_hub/retrieval.py", "HybridRetriever.search() + synthesize_rag()"),
-    "tickets": ("acme_hub/domain.py", "get_ticket_scoped()"),
-    "billing_refund": ("acme_hub/graph.py", "billing_refund_hitl_node() -> interrupt()"),
-    "general": ("acme_hub/memory.py", "trim_messages_safely() + synthesize_general()"),
+    "docs_rag": (
+        "acme_hub/graph.py → retrieval.py",
+        "docs_rag_specialist_node() → HybridRetriever.search()",
+    ),
+    "tickets": (
+        "acme_hub/graph.py → domain.py",
+        "tickets_specialist_node() → get_ticket_scoped()",
+    ),
+    "billing_refund": ("acme_hub/graph.py", "billing_refund_hitl_node() → interrupt()"),
+    "general": (
+        "acme_hub/graph.py → memory.py",
+        "general_assistant_node() → trim_messages_safely()",
+    ),
     "blocked": ("acme_hub/graph.py", "blocked_node()"),
 }
 

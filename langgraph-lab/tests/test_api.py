@@ -74,8 +74,8 @@ def test_chat_stream_emits_sse_steps_deltas_and_done():
     assert resp.status_code == 200
     assert "text/event-stream" in resp.headers["content-type"]
     assert "event: step" in resp.text
-    assert "acme_hub/security.py" in resp.text
-    assert "acme_hub/domain.py" in resp.text
+    assert "security.py" in resp.text
+    assert "domain.py" in resp.text
     assert "event: delta" in resp.text
     assert "event: answer" in resp.text
     assert "TKT-402" in resp.text
