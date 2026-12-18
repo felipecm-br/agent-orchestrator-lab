@@ -98,3 +98,18 @@ def test_chat_stream_emits_hitl_event_on_interrupt():
     assert resp.status_code == 200
     assert "event: hitl" in resp.text
     assert "approve_refund" in resp.text
+
+
+def test_cors_allows_private_network_preflight_for_github_pages_debugger():
+    client = _make_client()
+    resp = client.options(
+        "/v1/chat/stream",
+        headers={
+            "Origin": "https://felipecm-br.github.io",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type,x-tenant-id,x-user-id,x-user-roles",
+            "Access-Control-Request-Private-Network": "true",
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.headers.get("access-control-allow-private-network") == "true"

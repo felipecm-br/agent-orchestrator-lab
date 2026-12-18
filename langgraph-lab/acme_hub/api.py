@@ -159,6 +159,7 @@ def create_app(runtime: RuntimeBundle | None = None) -> FastAPI:
             "*",
         ],
         allow_credentials=False,
+        allow_private_network=True,
         allow_methods=["*"],
         allow_headers=["*"],
         expose_headers=["X-Trace-Id"],
