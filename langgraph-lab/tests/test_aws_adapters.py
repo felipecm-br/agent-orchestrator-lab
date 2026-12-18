@@ -78,6 +78,15 @@ class FakeBedrockClient:
             }
         }
 
+    def converse_stream(self, **kwargs: Any) -> dict[str, Any]:
+        self.converse_calls.append(kwargs)
+        return {
+            "stream": [
+                {"contentBlockDelta": {"delta": {"text": "Token 1 "}}},
+                {"contentBlockDelta": {"delta": {"text": "Token 2"}}},
+            ]
+        }
+
     def invoke_model(self, **kwargs: Any) -> dict[str, Any]:
         self.embed_calls.append(kwargs)
         body = json.dumps({"embedding": [0.5, 0.5, 0.5, 0.5]}).encode("utf-8")
@@ -119,6 +128,9 @@ def test_bedrock_synthesizer_and_embedder_contracts():
     embedder = BedrockEmbedder(bedrock_client=fake_bedrock)
     vec = embedder.embed("ERR-104")
     assert vec == [0.5, 0.5, 0.5, 0.5]
+
+    streamed = list(synth.stream_text(query="erro ERR-104"))
+    assert streamed == ["Token 1 ", "Token 2"]
 
 
 def test_aws_mode_dynamodb_checkpointer_persists_multiturn_and_hitl():

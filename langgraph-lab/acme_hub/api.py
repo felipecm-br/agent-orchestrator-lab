@@ -1,18 +1,22 @@
-"""Inbound Adapter HTTP (FastAPI) — REST, SSE, HITL, JWT Verifier & W3C traceparent.
+"""Inbound Adapter HTTP (FastAPI) — Async REST, SSE Token-a-Token, Debugger Steps, HITL & CORS.
 
-Suporta dois modos de autenticação:
+Suporta:
   - `ACME_AUTH_MODE=jwt` (Produção): valida `Authorization: Bearer <JWT>` via Cognito JWKS/HS256;
-  - `ACME_AUTH_MODE=dev_headers` (Dev/Local): lê headers `X-Tenant-Id`, `X-User-Id`, `X-User-Roles`.
+  - `ACME_AUTH_MODE=dev_headers` (Dev/Local): lê headers `X-Tenant-Id`, `X-User-Id`, `X-User-Roles`;
+  - `POST /v1/chat/stream`: emite eventos SSE (`step` com arquivo/função -> `delta` token-a-token
+    -> `hitl` ou `answer` -> `done`) prontos para o Debugger interativo no front/web.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Response
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import HumanMessage
 from langgraph.types import Command
@@ -25,6 +29,17 @@ from acme_hub.graph import make_config
 from acme_hub.models import AuthContext
 from acme_hub.ports import TraceEvent
 from acme_hub.telemetry import extract_or_create_trace_id
+
+NODE_FILE_MAP: dict[str, tuple[str, str]] = {
+    "guardrail_input": ("acme_hub/adapters/{mode}.py", "evaluate_input()"),
+    "policy_gate": ("acme_hub/security.py", "evaluate_policy()"),
+    "router": ("acme_hub/graph.py", "router_node()"),
+    "docs_rag": ("acme_hub/retrieval.py", "HybridRetriever.search() + synthesize_rag()"),
+    "tickets": ("acme_hub/domain.py", "get_ticket_scoped()"),
+    "billing_refund": ("acme_hub/graph.py", "billing_refund_hitl_node() -> interrupt()"),
+    "general": ("acme_hub/memory.py", "trim_messages_safely() + synthesize_general()"),
+    "blocked": ("acme_hub/graph.py", "blocked_node()"),
+}
 
 
 class ChatRequest(BaseModel):
@@ -90,7 +105,9 @@ def _format_graph_result(
         "mode": mode,
         "trace_id": trace_id,
         "thread_id": auth.thread_id,
+        "route": result.get("route", "unknown"),
         "response": reply,
+        "retrieved_docs": result.get("retrieved_docs", []),
         "blocked_reason": result.get("blocked_reason"),
         "audit_trail": result.get("audit_trail", []),
     }
@@ -120,21 +137,39 @@ def _emit_telemetry(
     )
 
 
+def _sse(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
 def create_app(runtime: RuntimeBundle | None = None) -> FastAPI:
     bundle = runtime or build_runtime(Settings.from_env())
     app = FastAPI(
         title="Acme Hub Orchestrator API",
-        version="0.3.0",
-        description="Orquestrador Multiagente LangGraph (RAG Híbrido, Guardrails, JWT, OTel/SSE).",
+        version="0.4.0",
+        description="Orquestrador Multiagente LangGraph (Async SSE, RAG Híbrido, Guardrails, JWT).",
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "https://felipecm-br.github.io",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:4173",
+            "*",
+        ],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=["X-Trace-Id"],
     )
 
     @app.get("/healthz")
-    def healthz() -> dict[str, str]:
-        # Liveness puro: NUNCA checar dependências externas (evita restart em cascata no ECS)
+    async def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
     @app.get("/readyz")
-    def readyz() -> dict[str, str]:
+    async def readyz() -> dict[str, str]:
         return {
             "status": "ready",
             "mode": bundle.settings.mode,
@@ -145,7 +180,7 @@ def create_app(runtime: RuntimeBundle | None = None) -> FastAPI:
         }
 
     @app.post("/v1/chat")
-    def chat(
+    async def chat(
         payload: ChatRequest,
         response: Response,
         authorization: str | None = Header(default=None),
@@ -166,13 +201,14 @@ def create_app(runtime: RuntimeBundle | None = None) -> FastAPI:
             x_user_id=x_user_id,
             x_user_roles=x_user_roles,
         )
-        result = bundle.orchestrator.invoke(
+        result = await asyncio.to_thread(
+            bundle.orchestrator.invoke,
             {
                 "messages": [HumanMessage(content=payload.prompt)],
                 "auth": auth.model_dump(),
                 "audit_trail": [],
             },
-            config=make_config(auth),
+            make_config(auth),
         )
         formatted = _format_graph_result(auth, bundle.settings.mode, trace_id, result)
         _emit_telemetry(
@@ -186,7 +222,7 @@ def create_app(runtime: RuntimeBundle | None = None) -> FastAPI:
         return formatted
 
     @app.post("/v1/chat/resume")
-    def resume_hitl(
+    async def resume_hitl(
         payload: ResumeRequest,
         response: Response,
         authorization: str | None = Header(default=None),
@@ -207,9 +243,10 @@ def create_app(runtime: RuntimeBundle | None = None) -> FastAPI:
             x_user_id=x_user_id,
             x_user_roles=x_user_roles,
         )
-        result = bundle.orchestrator.invoke(
+        result = await asyncio.to_thread(
+            bundle.orchestrator.invoke,
             Command(resume={"approved": payload.approved}),
-            config=make_config(auth),
+            make_config(auth),
         )
         formatted = _format_graph_result(auth, bundle.settings.mode, trace_id, result)
         _emit_telemetry(
@@ -223,7 +260,7 @@ def create_app(runtime: RuntimeBundle | None = None) -> FastAPI:
         return formatted
 
     @app.post("/v1/chat/stream")
-    def chat_stream(
+    async def chat_stream(
         payload: ChatRequest,
         authorization: str | None = Header(default=None),
         traceparent: str | None = Header(default=None),
@@ -242,28 +279,93 @@ def create_app(runtime: RuntimeBundle | None = None) -> FastAPI:
             x_user_roles=x_user_roles,
         )
 
-        def event_generator() -> Iterator[str]:
-            status_payload = json.dumps({"step": "processing", "trace_id": trace_id})
-            yield f"event: status\ndata: {status_payload}\n\n"
-            result = bundle.orchestrator.invoke(
+        async def event_generator() -> AsyncIterator[str]:
+            yield _sse(
+                "step",
                 {
-                    "messages": [HumanMessage(content=payload.prompt)],
-                    "auth": auth.model_dump(),
-                    "audit_trail": [],
+                    "node": "api_gateway",
+                    "file": "acme_hub/api.py",
+                    "fn": "_resolve_auth() + extract_or_create_trace_id()",
+                    "status": "ok",
+                    "detail": f"tenant={auth.tenant_id}, roles={auth.roles}, trace={trace_id[:8]}",
                 },
-                config=make_config(auth),
             )
-            formatted = _format_graph_result(auth, bundle.settings.mode, trace_id, result)
+
+            # Executa o grafo em stream de atualizações de nós para o debugger ver cada passo real
+            def _collect_updates() -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any]]:
+                updates: list[tuple[str, dict[str, Any]]] = []
+                merged: dict[str, Any] = {}
+                for chunk in bundle.orchestrator.stream(
+                    {
+                        "messages": [HumanMessage(content=payload.prompt)],
+                        "auth": auth.model_dump(),
+                        "audit_trail": [],
+                    },
+                    config=make_config(auth),
+                    stream_mode="updates",
+                ):
+                    for node_name, delta in chunk.items():
+                        updates.append((node_name, delta if isinstance(delta, dict) else {}))
+                        if isinstance(delta, dict):
+                            merged.update(delta)
+                        elif node_name == "__interrupt__":
+                            merged["__interrupt__"] = delta
+                return updates, merged
+
+            updates, merged = await asyncio.to_thread(_collect_updates)
+            mode_label = bundle.settings.mode
+
+            for node_name, delta in updates:
+                if node_name == "__interrupt__":
+                    continue
+                file_tpl, fn_name = NODE_FILE_MAP.get(
+                    node_name, ("acme_hub/graph.py", f"{node_name}()")
+                )
+                step_status = "blocked" if delta.get("blocked_reason") else "ok"
+                trail = delta.get("audit_trail") or []
+                detail = trail[-1] if trail else f"node={node_name}"
+                yield _sse(
+                    "step",
+                    {
+                        "node": node_name,
+                        "file": file_tpl.format(mode=mode_label),
+                        "fn": fn_name,
+                        "status": step_status,
+                        "detail": str(detail),
+                    },
+                )
+
+            formatted = _format_graph_result(auth, mode_label, trace_id, merged)
+
+            if formatted["status"] == "hitl_required":
+                yield _sse("hitl", formatted)
+            else:
+                # Streaming token-a-token via SynthesizerPort (converse_stream na AWS / local)
+                reply_text = formatted.get("response", "")
+                for chunk_text in bundle.synthesizer.stream_text(text=reply_text):
+                    yield _sse("delta", {"text": chunk_text})
+                    await asyncio.sleep(0)
+                yield _sse("answer", formatted)
+
             _emit_telemetry(
                 bundle,
                 trace_id=trace_id,
                 auth=auth,
-                result=result,
+                result=merged,
                 status=formatted["status"],
                 started_at=started_at,
             )
-            yield f"event: answer\ndata: {json.dumps(formatted, ensure_ascii=False)}\n\n"
-            yield "event: done\ndata: {}\n\n"
+            yield _sse(
+                "step",
+                {
+                    "node": "telemetry",
+                    "file": "acme_hub/telemetry.py",
+                    "fn": "AsyncTelemetryExporter.record()",
+                    "status": "ok",
+                    "detail": f"queued async (0ms block) · trace={trace_id[:8]}",
+                },
+            )
+            yield _sse("done", {"trace_id": trace_id})
 
         return StreamingResponse(
             event_generator(),

@@ -18,7 +18,7 @@ from acme_hub.auth import JWTAuthVerifier
 from acme_hub.config import Settings
 from acme_hub.domain import build_retriever
 from acme_hub.graph import build_orchestrator
-from acme_hub.ports import AuthVerifierPort, GuardrailPort, TelemetryPort
+from acme_hub.ports import AuthVerifierPort, GuardrailPort, SynthesizerPort, TelemetryPort
 from acme_hub.telemetry import AsyncTelemetryExporter
 
 
@@ -27,6 +27,7 @@ class RuntimeBundle:
     settings: Settings
     orchestrator: Any
     telemetry: TelemetryPort
+    synthesizer: SynthesizerPort
     auth_verifier: AuthVerifierPort | None = None
 
 
@@ -97,5 +98,6 @@ def build_runtime(
         settings=cfg,
         orchestrator=orchestrator,
         telemetry=tel,
+        synthesizer=synthesizer,
         auth_verifier=verifier,
     )

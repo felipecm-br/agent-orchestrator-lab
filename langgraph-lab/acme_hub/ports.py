@@ -32,7 +32,7 @@ class TraceEvent:
 
 
 class SynthesizerPort(Protocol):
-    """Gera respostas finais para o especialista RAG e o assistente geral."""
+    """Gera respostas finais (síncrono ou streaming token-a-token) para RAG e geral."""
 
     def synthesize_rag(
         self,
@@ -49,6 +49,15 @@ class SynthesizerPort(Protocol):
         query: str,
         history: list[AnyMessage],
     ) -> str: ...
+
+    def stream_text(
+        self,
+        *,
+        text: str | None = None,
+        query: str | None = None,
+        docs: list[dict[str, Any]] | None = None,
+        history: list[AnyMessage] | None = None,
+    ) -> Any: ...
 
 
 class EmbeddingPort(Protocol):

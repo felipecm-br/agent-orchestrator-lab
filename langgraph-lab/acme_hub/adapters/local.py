@@ -60,3 +60,19 @@ class LocalSynthesizer:
     ) -> str:
         turns = sum(1 for m in history if isinstance(m, HumanMessage))
         return f"Acme Hub pronto! (turno #{turns} na sessão segura). Recebi: '{query}'"
+
+    def stream_text(
+        self,
+        *,
+        text: str | None = None,
+        query: str | None = None,
+        docs: list[dict[str, Any]] | None = None,
+        history: list[AnyMessage] | None = None,
+    ):
+        """Emite chunks palavra-a-palavra simulando SSE token-a-token sem rede."""
+        del query, docs, history
+        content = text or ""
+        words = content.split(" ")
+        for idx, word in enumerate(words):
+            suffix = " " if idx < len(words) - 1 else ""
+            yield f"{word}{suffix}"

@@ -58,7 +58,7 @@ def test_chat_requires_identity_headers_and_supports_hitl_resume():
     assert "Reembolso aprovado e executado" in resumed_body["response"]
 
 
-def test_chat_stream_emits_sse_events():
+def test_chat_stream_emits_sse_steps_deltas_and_done():
     client = _make_client()
     headers = {
         "X-Tenant-Id": "org-alpha",
@@ -73,7 +73,28 @@ def test_chat_stream_emits_sse_events():
     )
     assert resp.status_code == 200
     assert "text/event-stream" in resp.headers["content-type"]
-    assert "event: status" in resp.text
+    assert "event: step" in resp.text
+    assert "acme_hub/security.py" in resp.text
+    assert "acme_hub/domain.py" in resp.text
+    assert "event: delta" in resp.text
     assert "event: answer" in resp.text
     assert "TKT-402" in resp.text
     assert "event: done" in resp.text
+
+
+def test_chat_stream_emits_hitl_event_on_interrupt():
+    client = _make_client()
+    headers = {
+        "X-Tenant-Id": "org-alpha",
+        "X-User-Id": "user-carol",
+        "X-User-Roles": "admin",
+    }
+
+    resp = client.post(
+        "/v1/chat/stream",
+        headers=headers,
+        json={"session_id": "sess-sse-hitl", "prompt": "Quero aprovar reembolso de R$ 750"},
+    )
+    assert resp.status_code == 200
+    assert "event: hitl" in resp.text
+    assert "approve_refund" in resp.text
