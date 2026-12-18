@@ -8,15 +8,22 @@ Repositório prático de **Engenharia de IA Generativa e Orquestração Multiage
 
 ```text
 agent-orchestrator-lab/
-├── langgraph-lab/               # v2 Modular (Local, zero custo AWS, ruff + pytest)
+├── langgraph-lab/               # v2 Modular Dual-Mode (ACME_MODE=local|aws · ruff + 13 testes pytest)
 │   ├── acme_hub/
+│   │   ├── config.py            # Settings 12-Factor (local vs AWS Bedrock/DynamoDB)
+│   │   ├── ports.py             # Outbound Ports hexagonais (SynthesizerPort, EmbeddingPort)
 │   │   ├── models.py            # Contratos tipados (AuthContext JWT, PolicyDecision, AgentState)
 │   │   ├── security.py          # Guardrails (PII + Injection) + Policy Gate fail-closed
 │   │   ├── memory.py            # trim_messages_safely() (protege pares tool_calls/ToolMessage)
 │   │   ├── domain.py            # Domínio hexagonal (Pre-Filter RAG + Tickets por tenant)
-│   │   ├── graph.py             # Inbound Adapter LangGraph (3 especialistas + Checkpointer + HITL)
-│   │   └── mcp_server.py        # Inbound Adapter MCP (SDK Python v2 - MCPServer)
-│   ├── tests/                   # 8 testes automatizados (pytest)
+│   │   ├── adapters/            # local.py (0 custo) e aws.py (Bedrock Converse/Titan + DynamoDBCheckpointer com TTL)
+│   │   ├── factory.py           # Composition Root (seleciona local ou aws automaticamente)
+│   │   ├── graph.py             # Inbound Adapter LangGraph (3 especialistas + HITL interrupt)
+│   │   ├── mcp_server.py        # Inbound Adapter MCP (SDK Python v2 - MCPServer)
+│   │   └── api.py               # Inbound Adapter FastAPI (/healthz, /readyz, /v1/chat, /v1/chat/resume, SSE)
+│   ├── scripts/aws_setup.sh     # Provisiona DynamoDB (PAY_PER_REQUEST + TTL) de forma idempotente
+│   ├── Dockerfile               # Multi-stage Python 3.12 + uv pronto para ECS Fargate / App Runner
+│   ├── tests/                   # 13 testes automatizados (Grafo, MCP v2, Adapters AWS e FastAPI/SSE)
 │   └── pyproject.toml
 ├── lambda_function.py           # v1 Serverless AWS (Bedrock Nova Micro + Titan + DynamoDB + S3 + Langfuse)
 ├── ingest_kb.py                 # Pipeline de geração de embeddings (Titan v2) e upload no S3
@@ -52,6 +59,7 @@ uv run python -m acme_hub.mcp_server
 | **RAG Multi-Tenant** | `search_kb_with_prefilter()` aplicando `tenant_id`, `allowed_domains` e `owner_id` **antes** do Top-K (`public_docs`, `ops_playbooks`, `billing_contracts`, `user_notes`) |
 | **Ações Críticas (HITL)** | `approve_refund` exige role `admin` + `interrupt()` pausando no Checkpointer + retomada via `Command(resume=...)` com `idempotency_key` |
 | **MCP (Hexagonal)** | `MCPServer` (SDK v2) expondo `search_workspace_kb`, `get_ticket_status`, `@mcp.resource()` e `@mcp.prompt()` sobre a mesma lógica de domínio |
+| **Dual Mode (`local` \| `aws`)** | `ACME_MODE=local` (grátis/CI) e `ACME_MODE=aws` (**Bedrock Nova Micro + Titan v2 + DynamoDBCheckpointer com TTL** + FastAPI SSE + `Dockerfile`) |
 
 ## Evolução v1 (AWS Serverless)
 

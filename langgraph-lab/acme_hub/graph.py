@@ -1,18 +1,25 @@
-"""Inbound Adapter LangGraph — Grafo, Especialistas, Checkpointer e HITL."""
+"""Inbound Adapter LangGraph — Grafo, Especialistas, Checkpointer e HITL.
+
+Desacoplado de provedor via injeção de `SynthesizerPort` e `BaseCheckpointSaver`
+(roda 100% local com LocalSynthesizer/MemorySaver ou na AWS com Bedrock/DynamoDB).
+"""
 
 from __future__ import annotations
 
 import re
 from typing import Any
 
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
+from acme_hub.adapters.local import LocalSynthesizer
 from acme_hub.domain import get_ticket_scoped, search_kb_with_prefilter
 from acme_hub.memory import trim_messages_safely
 from acme_hub.models import AgentState, AuthContext, PolicyDecision, RouteName
+from acme_hub.ports import SynthesizerPort
 from acme_hub.security import evaluate_policy, has_prompt_injection, redact_pii
 
 
@@ -93,35 +100,6 @@ def router_node(state: AgentState) -> dict[str, Any]:
     }
 
 
-def docs_rag_specialist_node(state: AgentState) -> dict[str, Any]:
-    auth = AuthContext(**state["auth"])
-    policy = PolicyDecision(**state["policy"])
-
-    docs = search_kb_with_prefilter(
-        query=state["sanitized_input"],
-        tenant_id=auth.tenant_id,
-        user_id=auth.user_id,
-        allowed_domains=policy.allowed_domains,
-        top_k=2,
-    )
-    safe_history = trim_messages_safely(state["messages"], max_messages=6)
-
-    if not docs:
-        reply = (
-            "Não encontrei documentos autorizados para o seu perfil "
-            f"(domínios permitidos: {', '.join(policy.allowed_domains)})."
-        )
-    else:
-        citations = "; ".join(f"[{d['id']}] {d['title']}: {d['content']}" for d in docs)
-        reply = f"Documentos autorizados ({len(safe_history)} msgs no contexto): {citations}"
-
-    return {
-        "retrieved_docs": docs,
-        "messages": [AIMessage(content=reply)],
-        "audit_trail": [*state["audit_trail"], f"docs_rag:found({len(docs)})"],
-    }
-
-
 def tickets_specialist_node(state: AgentState) -> dict[str, Any]:
     auth = AuthContext(**state["auth"])
     match = re.search(r"tkt-\d+", state["sanitized_input"], re.IGNORECASE)
@@ -193,19 +171,6 @@ def billing_refund_hitl_node(state: AgentState) -> dict[str, Any]:
     }
 
 
-def general_assistant_node(state: AgentState) -> dict[str, Any]:
-    safe_history = trim_messages_safely(state["messages"], max_messages=6)
-    turns = sum(1 for m in safe_history if isinstance(m, HumanMessage))
-    reply = (
-        f"Acme Hub pronto! (turno #{turns} na sessão segura). "
-        f"Recebi: '{state['sanitized_input']}'"
-    )
-    return {
-        "messages": [AIMessage(content=reply)],
-        "audit_trail": [*state["audit_trail"], f"general:turn({turns})"],
-    }
-
-
 def blocked_node(state: AgentState) -> dict[str, Any]:
     reason = state.get("blocked_reason") or "policy_blocked"
     return {
@@ -224,7 +189,53 @@ def _route_after_router(state: AgentState) -> str:
     return state["route"]
 
 
-def build_orchestrator(checkpointer: MemorySaver | None = None):
+def build_orchestrator(
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
+    synthesizer: SynthesizerPort | None = None,
+    max_history_messages: int = 6,
+):
+    """Monta e compila o grafo injetando adapters de persistência e síntese (Local ou AWS)."""
+    synth: SynthesizerPort = synthesizer or LocalSynthesizer()
+
+    def docs_rag_specialist_node(state: AgentState) -> dict[str, Any]:
+        auth = AuthContext(**state["auth"])
+        policy = PolicyDecision(**state["policy"])
+
+        docs = search_kb_with_prefilter(
+            query=state["sanitized_input"],
+            tenant_id=auth.tenant_id,
+            user_id=auth.user_id,
+            allowed_domains=policy.allowed_domains,
+            top_k=2,
+        )
+        safe_history = trim_messages_safely(
+            state["messages"], max_messages=max_history_messages
+        )
+        reply = synth.synthesize_rag(
+            query=state["sanitized_input"],
+            docs=docs,
+            history=safe_history,
+            allowed_domains=policy.allowed_domains,
+        )
+        return {
+            "retrieved_docs": docs,
+            "messages": [AIMessage(content=reply)],
+            "audit_trail": [*state["audit_trail"], f"docs_rag:found({len(docs)})"],
+        }
+
+    def general_assistant_node(state: AgentState) -> dict[str, Any]:
+        safe_history = trim_messages_safely(
+            state["messages"], max_messages=max_history_messages
+        )
+        reply = synth.synthesize_general(
+            query=state["sanitized_input"],
+            history=safe_history,
+        )
+        return {
+            "messages": [AIMessage(content=reply)],
+            "audit_trail": [*state["audit_trail"], "general:answered"],
+        }
+
     graph = StateGraph(AgentState)
 
     graph.add_node("guardrail_input", guardrail_input_node)
