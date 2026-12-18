@@ -1,40 +1,101 @@
 # Agent Orchestrator Lab
 
-Repositório prático de **Engenharia de IA Generativa e Orquestração Multiagente**, cobrindo a evolução real de uma PoC serverless na AWS (`lambda_function.py`) para uma arquitetura de produção com **LangGraph**, **Controle de Memória Seguro**, **Guardrails**, **OPA (ABAC Multi-Tenant)**, **RAG com Pre-Filtering**, **Human-in-the-Loop (`interrupt`)** e **MCP (`MCPServer` SDK v2)**.
+**English** | [Português (BR)](README.pt-BR.md)
 
-> **Guia teórico, diagramas e Mock Interview (90s):** acompanhe o mini-curso interativo em [`agentic-architecture-guide`](https://github.com/felipecm-br/agentic-architecture-guide).
+Hands-on repository for **Generative AI Engineering & Multi-Agent Orchestration**, documenting the evolution from a serverless AWS proof of concept (`lambda_function.py`) to a production-grade hexagonal architecture with **LangGraph**, **Safe Memory Management**, **Guardrails**, **OPA (Multi-Tenant ABAC)**, **Hybrid RAG with Pre-Filtering**, **Human-in-the-Loop (`interrupt`)**, and **MCP (`MCPServer` SDK v2)**.
 
-## Estrutura do Repositório
+## Architecture Overview (v2 — Hexagonal Dual-Mode)
+
+```mermaid
+flowchart TB
+    subgraph Clients["Clients & Consumers"]
+        HTTP["Web / API Client\n(HTTP + SSE Streaming)"]
+        MCPClient["MCP Host / IDE\n(stdio / Streamable HTTP)"]
+    end
+
+    subgraph Inbound["Inbound Adapters (acme_hub)"]
+        API["FastAPI API (api.py)\n/v1/chat · /v1/chat/resume · /healthz · /readyz"]
+        Auth["Auth Verifier (auth.py)\nCognito JWKS RS256 / HS256 -> AuthContext"]
+        MCP["MCPServer SDK v2 (mcp_server.py)\nTools · Resources · Prompts"]
+    end
+
+    subgraph Graph["LangGraph Orchestrator (graph.py · StateGraph)"]
+        Guard["guardrail_input\nPII Redaction + Prompt Injection"]
+        Policy["policy_gate (fail-closed ABAC)\nmember / operator / admin"]
+        Router["router\nDeterministic 0-token cascade"]
+        RAG["docs_rag\nHybrid RAG + trim_messages_safely"]
+        Tickets["tickets\nTenant-scoped lookup"]
+        Refund["billing_refund (write)\nadmin role + HITL interrupt()"]
+        General["general\nConversational synthesis"]
+        Blocked["blocked\nSafe policy denial"]
+    end
+
+    subgraph Core["Hexagonal Domain Core"]
+        Domain["domain.py & retrieval.py\nPre-Filter (tenant_id, domain, owner_id)\nBM25 + Dense Vector + RRF (k=60)"]
+    end
+
+    subgraph Outbound["Outbound Adapters (ACME_MODE=local | aws)"]
+        Local["Local Mode ($0 Offline)\nMemorySaver · LocalSynthesizer\nLocalHashEmbedder · LocalGuardrail"]
+        AWS["AWS Mode (Production)\nAmazon Bedrock (Nova Micro + Titan v2 + Guardrails)\nDynamoDBCheckpointer (TTL + PITR)"]
+        Telemetry["Async Telemetry (telemetry.py)\nW3C traceparent -> Langfuse / OTel"]
+    end
+
+    HTTP --> API --> Auth --> Guard
+    MCPClient --> MCP --> Domain
+
+    Guard --> Policy
+    Policy -->|denied| Blocked
+    Policy -->|allowed| Router
+
+    Router --> RAG
+    Router --> Tickets
+    Router --> Refund
+    Router --> General
+
+    RAG --> Domain
+    Tickets --> Domain
+
+    Graph -.->|Ports| Local
+    Graph -.->|Ports| AWS
+    API -.->|Non-blocking queue| Telemetry
+```
+
+## Repository Structure
 
 ```text
 agent-orchestrator-lab/
-├── langgraph-lab/               # v2 Modular Dual-Mode (ACME_MODE=local|aws · ruff + 13 testes pytest)
+├── langgraph-lab/               # v2 Modular Dual-Mode (ACME_MODE=local|aws · ruff + 20 pytest tests)
 │   ├── acme_hub/
-│   │   ├── config.py            # Settings 12-Factor (local vs AWS Bedrock/DynamoDB)
-│   │   ├── ports.py             # Outbound Ports hexagonais (SynthesizerPort, EmbeddingPort)
-│   │   ├── models.py            # Contratos tipados (AuthContext JWT, PolicyDecision, AgentState)
-│   │   ├── security.py          # Guardrails (PII + Injection) + Policy Gate fail-closed
-│   │   ├── memory.py            # trim_messages_safely() (protege pares tool_calls/ToolMessage)
-│   │   ├── domain.py            # Domínio hexagonal (Pre-Filter RAG + Tickets por tenant)
-│   │   ├── adapters/            # local.py (0 custo) e aws.py (Bedrock Converse/Titan + DynamoDBCheckpointer com TTL)
-│   │   ├── factory.py           # Composition Root (seleciona local ou aws automaticamente)
-│   │   ├── graph.py             # Inbound Adapter LangGraph (3 especialistas + HITL interrupt)
-│   │   ├── mcp_server.py        # Inbound Adapter MCP (SDK Python v2 - MCPServer)
-│   │   └── api.py               # Inbound Adapter FastAPI (/healthz, /readyz, /v1/chat, /v1/chat/resume, SSE)
-│   ├── scripts/aws_setup.sh     # Provisiona DynamoDB (PAY_PER_REQUEST + TTL) de forma idempotente
-│   ├── Dockerfile               # Multi-stage Python 3.12 + uv pronto para ECS Fargate / App Runner
-│   ├── tests/                   # 13 testes automatizados (Grafo, MCP v2, Adapters AWS e FastAPI/SSE)
+│   │   ├── config.py            # 12-Factor settings (local vs AWS Bedrock/DynamoDB)
+│   │   ├── ports.py             # Hexagonal outbound ports (Synthesizer, Embedding, Guardrail, Auth, Telemetry)
+│   │   ├── models.py            # Typed contracts (AuthContext JWT, PolicyDecision, AgentState)
+│   │   ├── auth.py              # Cryptographic Bearer JWT verifier (Cognito JWKS RS256 / HS256)
+│   │   ├── security.py          # Guardrails (PII + Prompt Injection) + fail-closed Policy Gate
+│   │   ├── memory.py            # trim_messages_safely() (preserves tool_calls/ToolMessage pairs)
+│   │   ├── retrieval.py         # HybridRetriever (BM25 + Dense Vector + RRF k=60 + Pre-Filter)
+│   │   ├── domain.py            # Hexagonal domain core (multi-tenant KB + scoped tickets)
+│   │   ├── telemetry.py         # W3C traceparent propagation + non-blocking AsyncTelemetryExporter
+│   │   ├── adapters/            # local.py ($0 offline) and aws.py (Bedrock Converse/Titan/Guardrails + DynamoDBCheckpointer w/ TTL)
+│   │   ├── factory.py           # Composition root (selects local or aws runtime automatically)
+│   │   ├── graph.py             # LangGraph inbound adapter (3 specialists + HITL interrupt)
+│   │   ├── mcp_server.py        # MCP inbound adapter (Python SDK v2 - MCPServer)
+│   │   └── api.py               # FastAPI inbound adapter (/healthz, /readyz, /v1/chat, /v1/chat/resume, SSE)
+│   ├── infra/terraform/         # Terraform IaC (DynamoDB PITR/TTL, Bedrock Guardrail, ECR, least-privilege IAM, AWS Budgets)
+│   ├── scripts/aws_setup.sh     # Idempotent DynamoDB provisioning (PAY_PER_REQUEST + TTL)
+│   ├── Dockerfile               # Multi-stage Python 3.12 + uv image for ECS Fargate / App Runner
+│   ├── tests/                   # 20 automated tests (Graph, MCP v2, AWS adapters, FastAPI/SSE, JWT, Guardrails, Golden Evals)
 │   └── pyproject.toml
 ├── lambda_function.py           # v1 Serverless AWS (Bedrock Nova Micro + Titan + DynamoDB + S3 + Langfuse)
-├── ingest_kb.py                 # Pipeline de geração de embeddings (Titan v2) e upload no S3
-├── test_agent.sh                # Script CLI de teste com Cognito JWT + API Gateway
-├── docs/                        # Documentação da stack serverless AWS
-└── AGENTS.md                    # Convenções de engenharia, segurança e workflow para agentes
+├── ingest_kb.py                 # Embedding pipeline (Titan v2) and S3 knowledge base upload
+├── test_agent.sh                # CLI test script using Cognito JWT + API Gateway (env-var configured)
+├── docs/                        # Documentation for the v1 serverless AWS stack
+├── README.pt-BR.md              # Optional documentation in Brazilian Portuguese
+└── AGENTS.md                    # Engineering, security, and workflow conventions for agents
 ```
 
-## Rodando o Lab v2 Localmente (LangGraph + MCP)
+## Running the v2 Lab Locally (LangGraph + MCP)
 
-Requisitos: Python 3.11+ e [`uv`](https://docs.astral.sh/uv/). Não exige credenciais AWS nem chaves de LLM.
+Requirements: Python 3.11+ and [`uv`](https://docs.astral.sh/uv/). No AWS credentials or LLM API keys required.
 
 ```bash
 cd langgraph-lab
@@ -42,27 +103,34 @@ uv run ruff check .
 uv run pytest -v
 ```
 
-Para executar o servidor MCP localmente via `stdio`:
+To run the FastAPI HTTP/SSE server locally:
+
+```bash
+cd langgraph-lab
+uv run uvicorn acme_hub.api:app --reload
+```
+
+To run the MCP server locally over `stdio`:
 
 ```bash
 cd langgraph-lab
 uv run python -m acme_hub.mcp_server
 ```
 
-## Pilares Demonstrados na Prática
+## Architecture Pillars Demonstrated
 
-| Pilar | Implementação em `langgraph-lab/` |
+| Pillar | Implementation in `langgraph-lab/` |
 | :--- | :--- |
-| **Orquestração** | `StateGraph` tipado (`AgentState` + `add_messages`) no case **Acme Hub (SaaS Helpdesk & Operações)** com 3 especialistas (`docs_rag`, `tickets`, `billing_refund`) e `recursion_limit` |
-| **Memória Segura** | Checkpointer isolado por `thread_id` composto (`TENANT#org#USER#id#SESSION#id`) + `trim_messages_safely()` (nunca quebra par `tool_calls`/`ToolMessage`) |
-| **RAG Híbrido Multi-Tenant** | `HybridRetriever` (**BM25 + Embeddings + RRF `k=60`**) com **Pre-Filter (`tenant_id`, `allowed_domains`, `owner_id`)** antes do Top-K (`LocalHashEmbedder` ou **Amazon Titan v2**) |
-| **Segurança SOTA** | **Bearer JWT criptográfico (Cognito JWKS RS256 / HS256)** + **Amazon Bedrock Guardrails (`apply_guardrail`)** + Policy Gate *fail-closed* + Prompt Caching (`cachePoint`) |
-| **Ações Críticas (HITL)** | `approve_refund` exige role `admin` + `interrupt()` pausando no Checkpointer + retomada via `Command(resume=...)` com `idempotency_key` |
-| **MCP (Hexagonal)** | `MCPServer` (SDK v2) expondo `search_workspace_kb`, `get_ticket_status`, `@mcp.resource()` e `@mcp.prompt()` sobre a mesma lógica de domínio |
-| **Observabilidade, Evals & IaC** | **W3C `traceparent` + `AsyncTelemetryExporter`** (não-bloqueante), **Golden Eval Suite (17 testes `pytest`)**, `Dockerfile` e **Terraform** (DynamoDB PITR/TTL, Guardrail, IAM *least privilege*, AWS Budgets) |
+| **Orchestration** | Typed `StateGraph` (`AgentState` + `add_messages`) for **Acme Hub (Multi-Tenant SaaS Helpdesk & Operations)** with 3 specialists (`docs_rag`, `tickets`, `billing_refund`) and `recursion_limit` fallback handling |
+| **Safe Memory** | Checkpointer isolated by composite `thread_id` (`TENANT#org#USER#id#SESSION#id`) + `trim_messages_safely()` (never splits `tool_calls`/`ToolMessage` pairs) |
+| **Multi-Tenant Hybrid RAG** | `HybridRetriever` (**BM25 + Dense Embeddings + RRF `k=60`**) enforcing **Pre-Filtering (`tenant_id`, `allowed_domains`, `owner_id`)** strictly before Top-K (`LocalHashEmbedder` or **Amazon Titan v2**) |
+| **Defense-in-Depth Security** | **Cryptographic Bearer JWT (Cognito JWKS RS256 / HS256)** + **Amazon Bedrock Guardrails (`apply_guardrail`)** + *fail-closed* Policy Gate + Prompt Caching (`cachePoint`) |
+| **Critical Actions (HITL)** | `approve_refund` requires `admin` role + `interrupt()` pausing on the Checkpointer + resumption via `Command(resume=...)` with `idempotency_key` |
+| **MCP (Hexagonal)** | `MCPServer` (SDK v2) exposing `search_workspace_kb`, `get_ticket_status`, `@mcp.resource()`, and `@mcp.prompt()` over the exact same domain core |
+| **Observability, Evals & IaC** | **W3C `traceparent` + `AsyncTelemetryExporter`** (non-blocking), **Golden Eval Suite (20 `pytest` tests)**, `Dockerfile`, and **Terraform** (DynamoDB PITR/TTL, Guardrail, *least-privilege* IAM, AWS Budgets) |
 
-## Evolução v1 (AWS Serverless)
+## v1 Evolution (AWS Serverless)
 
-A implementação original (API Gateway HTTP v2 + Cognito JWT + Lambda Python + Bedrock + DynamoDB + S3 + Langfuse) está preservada na raiz e documentada em:
+The original serverless implementation (API Gateway HTTP v2 + Cognito JWT + Python Lambda + Bedrock + DynamoDB + S3 + Langfuse) is preserved at the repository root and documented in:
 - [docs/arquitetura-e-fluxo.md](docs/arquitetura-e-fluxo.md)
 - [docs/passo-a-passo.md](docs/passo-a-passo.md)
