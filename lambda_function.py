@@ -14,15 +14,16 @@ langfuse = Langfuse(
 )
 
 # Inicialização dos clientes AWS
-bedrock_client = boto3.client("bedrock-runtime", region_name="us-east-1")
-dynamodb = boto3.resource("dynamodb", region_name="us-east-1")
-s3 = boto3.client("s3", region_name="us-east-1")
+AWS_REGION = os.environ.get("AWS_REGION", "us-east-1")
+bedrock_client = boto3.client("bedrock-runtime", region_name=AWS_REGION)
+dynamodb = boto3.resource("dynamodb", region_name=AWS_REGION)
+s3 = boto3.client("s3", region_name=AWS_REGION)
 
-table = dynamodb.Table("agent_memory")
-KB_BUCKET = "agent-kb-<AWS_ACCOUNT_ID>"
-KB_KEY = "knowledge_base.json"
-MODEL_ID = "amazon.nova-micro-v1:0"
-EMBEDDING_MODEL_ID = "amazon.titan-embed-text-v2:0"
+table = dynamodb.Table(os.environ.get("MEMORY_TABLE", "agent_memory"))
+KB_BUCKET = os.environ.get("KB_BUCKET", "")
+KB_KEY = os.environ.get("KB_KEY", "knowledge_base.json")
+MODEL_ID = os.environ.get("BEDROCK_MODEL_ID", "amazon.nova-micro-v1:0")
+EMBEDDING_MODEL_ID = os.environ.get("BEDROCK_EMBED_MODEL_ID", "amazon.titan-embed-text-v2:0")
 
 _CACHED_KB = None
 
@@ -118,6 +119,9 @@ def load_kb_from_s3() -> List[Dict[str, Any]]:
     global _CACHED_KB
     if _CACHED_KB is not None:
         return _CACHED_KB
+    if not KB_BUCKET:
+        print("Erro: variável de ambiente KB_BUCKET não configurada.")
+        return []
     try:
         obj = s3.get_object(Bucket=KB_BUCKET, Key=KB_KEY)
         data = json.loads(obj["Body"].read().decode("utf-8"))

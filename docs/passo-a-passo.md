@@ -84,7 +84,7 @@ Substituindo bancos vetoriais caros (como OpenSearch Serverless) por cálculo de
 2. **Ingestão e Vetorização de Documentos (`ingest_kb.py`):**
    - Cria documentos com políticas de trabalho remoto, reembolso e suporte de TI.
    - Gera vetores normalizados de 512 dimensões via **Amazon Titan Text Embeddings V2** (`amazon.titan-embed-text-v2:0`).
-   - Salva o índice em `s3://agent-kb-<AWS_ACCOUNT_ID>/knowledge_base.json`.
+   - Salva o índice em `s3://$KB_BUCKET/knowledge_base.json` (configure `KB_BUCKET=agent-kb-<AWS_ACCOUNT_ID>` no ambiente local e nas variáveis da Lambda).
 
 ---
 
@@ -131,9 +131,14 @@ Substituindo bancos vetoriais caros (como OpenSearch Serverless) por cálculo de
 
 ## 9. Testes e Validações de Ponta a Ponta
 
-Executados através do script utilitário [`test_agent.sh`](../test_agent.sh):
+Executados através do script utilitário [`test_agent.sh`](../test_agent.sh), fornecendo as configurações via variáveis de ambiente:
 
 ```bash
+export API_URL="https://<API_GATEWAY_ID>.execute-api.us-east-1.amazonaws.com/chat"
+export COGNITO_CLIENT_ID="<COGNITO_APP_CLIENT_ID>"
+export COGNITO_USER="testuser"
+export COGNITO_PASS="<SUA_SENHA>"
+
 # 1. Consulta RAG (Home Office)
 ./test_agent.sh "sessao-demo" "Quantos dias por semana posso fazer home office?"
 

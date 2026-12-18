@@ -1,12 +1,13 @@
 import json
+import os
 import boto3
-import math
 
-bedrock_runtime = boto3.client("bedrock-runtime", region_name="us-east-1")
-s3 = boto3.client("s3", region_name="us-east-1")
+AWS_REGION = os.environ.get("AWS_REGION", "us-east-1")
+bedrock_runtime = boto3.client("bedrock-runtime", region_name=AWS_REGION)
+s3 = boto3.client("s3", region_name=AWS_REGION)
 
-BUCKET_NAME = "agent-kb-<AWS_ACCOUNT_ID>"
-EMBEDDING_MODEL_ID = "amazon.titan-embed-text-v2:0"
+BUCKET_NAME = os.environ.get("KB_BUCKET", "")
+EMBEDDING_MODEL_ID = os.environ.get("BEDROCK_EMBED_MODEL_ID", "amazon.titan-embed-text-v2:0")
 
 # Documentos da Base de Conhecimento Interna da Empresa
 DOCUMENTS = [
@@ -50,6 +51,8 @@ def get_embedding(text: str):
     return res_body["embedding"]
 
 def main():
+    if not BUCKET_NAME:
+        raise SystemExit("Erro: defina a variável de ambiente KB_BUCKET (ex: KB_BUCKET=agent-kb-<account-id>).")
     print(f">> Gerando embeddings para {len(DOCUMENTS)} documentos via {EMBEDDING_MODEL_ID}...")
     knowledge_data = []
 

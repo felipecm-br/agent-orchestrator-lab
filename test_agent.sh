@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 
 SESSION_ID="${1:-sessao-auth-1}"
 PROMPT="${2:-Olá, qual a temperatura em Madri hoje?}"
-API_URL="https://<API_GATEWAY_ID>.execute-api.us-east-1.amazonaws.com/chat"
-CLIENT_ID="<COGNITO_APP_CLIENT_ID>"
-USERNAME="${COGNITO_USER:-testuser}"
-PASSWORD="${COGNITO_PASS:-<COGNITO_USER_PASSWORD>}"
+AWS_REGION="${AWS_REGION:-us-east-1}"
+API_URL="${API_URL:?Defina API_URL (ex: https://<api-id>.execute-api.us-east-1.amazonaws.com/chat)}"
+CLIENT_ID="${COGNITO_CLIENT_ID:?Defina COGNITO_CLIENT_ID com o App Client ID do Cognito}"
+USERNAME="${COGNITO_USER:?Defina COGNITO_USER com o usuário de teste do Cognito}"
+PASSWORD="${COGNITO_PASS:?Defina COGNITO_PASS com a senha do usuário no Cognito}"
 
 echo ">> 1. Autenticando no Amazon Cognito como '$USERNAME'..."
 ID_TOKEN=$(aws cognito-idp initiate-auth \
   --auth-flow USER_PASSWORD_AUTH \
   --client-id "$CLIENT_ID" \
   --auth-parameters USERNAME="$USERNAME",PASSWORD="$PASSWORD" \
-  --region us-east-1 \
+  --region "$AWS_REGION" \
   --query 'AuthenticationResult.IdToken' \
   --output text)
 
