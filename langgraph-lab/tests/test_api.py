@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from fastapi.testclient import TestClient
+from langgraph.errors import GraphRecursionError
 
 from acme_hub import Settings, build_runtime
 from acme_hub.api import create_app
+from acme_hub.telemetry import AsyncTelemetryExporter
 
 
 def _make_client() -> TestClient:
@@ -113,3 +115,48 @@ def test_cors_allows_private_network_preflight_for_github_pages_debugger():
     )
     assert resp.status_code == 200
     assert resp.headers.get("access-control-allow-private-network") == "true"
+
+
+def test_recursion_limit_error_returns_safe_fallback_and_emits_telemetry():
+    captured = []
+    telemetry = AsyncTelemetryExporter(sink=captured.append)
+    runtime = build_runtime(Settings(mode="local"), telemetry=telemetry)
+
+    class LoopingOrchestrator:
+        def invoke(self, *_args, **_kwargs):
+            raise GraphRecursionError("Recursion limit of 10 reached")
+
+        def stream(self, *_args, **_kwargs):
+            raise GraphRecursionError("Recursion limit of 10 reached")
+
+    runtime.orchestrator = LoopingOrchestrator()
+    client = TestClient(create_app(runtime))
+    headers = {
+        "X-Tenant-Id": "org-alpha",
+        "X-User-Id": "user-bob",
+        "X-User-Roles": "member",
+    }
+
+    resp = client.post(
+        "/v1/chat",
+        headers=headers,
+        json={"session_id": "sess-loop", "prompt": "loop infinito"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "fallback"
+    assert body["blocked_reason"] == "recursion_limit_exceeded"
+
+    stream_resp = client.post(
+        "/v1/chat/stream",
+        headers=headers,
+        json={"session_id": "sess-loop", "prompt": "loop infinito"},
+    )
+    assert stream_resp.status_code == 200
+    assert "recursion_limit_exceeded" in stream_resp.text
+    assert "event: done" in stream_resp.text
+
+    telemetry.flush(timeout=1.0)
+    telemetry.close()
+    assert len(captured) == 2
+    assert all(ev["status"] == "fallback" for ev in captured)

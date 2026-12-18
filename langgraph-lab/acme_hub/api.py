@@ -19,6 +19,7 @@ from fastapi import FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import HumanMessage
+from langgraph.errors import GraphRecursionError
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
@@ -31,28 +32,13 @@ from acme_hub.ports import TraceEvent
 from acme_hub.telemetry import extract_or_create_trace_id
 
 NODE_FILE_MAP: dict[str, tuple[str, str]] = {
-    "guardrail_input": (
-        "acme_hub/graph.py → adapters/{mode}.py",
-        "guardrail_input_node() → evaluate_input()",
-    ),
-    "policy_gate": (
-        "acme_hub/graph.py → security.py",
-        "policy_gate_node() → evaluate_policy()",
-    ),
+    "guardrail_input": ("acme_hub/adapters/{mode}.py", "evaluate_input()"),
+    "policy_gate": ("acme_hub/security.py", "evaluate_policy()"),
     "router": ("acme_hub/graph.py", "router_node()"),
-    "docs_rag": (
-        "acme_hub/graph.py → retrieval.py",
-        "docs_rag_specialist_node() → HybridRetriever.search()",
-    ),
-    "tickets": (
-        "acme_hub/graph.py → domain.py",
-        "tickets_specialist_node() → get_ticket_scoped()",
-    ),
-    "billing_refund": ("acme_hub/graph.py", "billing_refund_hitl_node() → interrupt()"),
-    "general": (
-        "acme_hub/graph.py → memory.py",
-        "general_assistant_node() → trim_messages_safely()",
-    ),
+    "docs_rag": ("acme_hub/retrieval.py", "HybridRetriever.search() + synthesize_rag()"),
+    "tickets": ("acme_hub/domain.py", "get_ticket_scoped()"),
+    "billing_refund": ("acme_hub/graph.py", "billing_refund_hitl_node() -> interrupt()"),
+    "general": ("acme_hub/memory.py", "trim_messages_safely() + synthesize_general()"),
     "blocked": ("acme_hub/graph.py", "blocked_node()"),
 }
 
@@ -152,6 +138,23 @@ def _emit_telemetry(
     )
 
 
+def _format_recursion_fallback(auth: AuthContext, mode: str, trace_id: str) -> dict[str, Any]:
+    return {
+        "status": "fallback",
+        "mode": mode,
+        "trace_id": trace_id,
+        "thread_id": auth.thread_id,
+        "route": "fallback",
+        "response": (
+            "Não consegui concluir sua solicitação dentro do limite seguro de etapas. "
+            "Tente reformular a pergunta ou acione o atendimento humano."
+        ),
+        "retrieved_docs": [],
+        "blocked_reason": "recursion_limit_exceeded",
+        "audit_trail": ["graph:recursion_limit_exceeded"],
+    }
+
+
 def _sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
@@ -217,16 +220,21 @@ def create_app(runtime: RuntimeBundle | None = None) -> FastAPI:
             x_user_id=x_user_id,
             x_user_roles=x_user_roles,
         )
-        result = await asyncio.to_thread(
-            bundle.orchestrator.invoke,
-            {
-                "messages": [HumanMessage(content=payload.prompt)],
-                "auth": auth.model_dump(),
-                "audit_trail": [],
-            },
-            make_config(auth),
-        )
-        formatted = _format_graph_result(auth, bundle.settings.mode, trace_id, result)
+        try:
+            result = await asyncio.to_thread(
+                bundle.orchestrator.invoke,
+                {
+                    "messages": [HumanMessage(content=payload.prompt)],
+                    "auth": auth.model_dump(),
+                    "audit_trail": [],
+                },
+                make_config(auth),
+            )
+            formatted = _format_graph_result(auth, bundle.settings.mode, trace_id, result)
+        except GraphRecursionError:
+            result = {"route": "fallback", "blocked_reason": "recursion_limit_exceeded"}
+            formatted = _format_recursion_fallback(auth, bundle.settings.mode, trace_id)
+
         _emit_telemetry(
             bundle,
             trace_id=trace_id,
@@ -328,8 +336,36 @@ def create_app(runtime: RuntimeBundle | None = None) -> FastAPI:
                             merged["__interrupt__"] = delta
                 return updates, merged
 
-            updates, merged = await asyncio.to_thread(_collect_updates)
             mode_label = bundle.settings.mode
+            try:
+                updates, merged = await asyncio.to_thread(_collect_updates)
+            except GraphRecursionError:
+                merged = {"route": "fallback", "blocked_reason": "recursion_limit_exceeded"}
+                formatted = _format_recursion_fallback(auth, mode_label, trace_id)
+                yield _sse(
+                    "step",
+                    {
+                        "node": "blocked",
+                        "file": "acme_hub/api.py",
+                        "fn": "except GraphRecursionError -> fallback",
+                        "status": "blocked",
+                        "detail": "recursion_limit_exceeded -> fallback seguro (sem HTTP 500)",
+                    },
+                )
+                for chunk_text in bundle.synthesizer.stream_text(text=formatted["response"]):
+                    yield _sse("delta", {"text": chunk_text})
+                    await asyncio.sleep(0)
+                yield _sse("answer", formatted)
+                _emit_telemetry(
+                    bundle,
+                    trace_id=trace_id,
+                    auth=auth,
+                    result=merged,
+                    status="fallback",
+                    started_at=started_at,
+                )
+                yield _sse("done", {"trace_id": trace_id})
+                return
 
             for node_name, delta in updates:
                 if node_name == "__interrupt__":
