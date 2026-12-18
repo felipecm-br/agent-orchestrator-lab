@@ -1,10 +1,35 @@
-"""Adapter Local determinístico (0 custo, sem rede — padrão para CI e estudo)."""
+"""Adapters Locais determinísticos (0 custo, sem rede — padrão para CI e estudo)."""
 
 from __future__ import annotations
 
 from typing import Any
 
 from langchain_core.messages import AnyMessage, HumanMessage
+
+from acme_hub.ports import GuardrailVerdict
+from acme_hub.security import has_prompt_injection, redact_pii
+
+
+class LocalGuardrail:
+    """Guardrail determinístico local (PII regex + detecção básica de Prompt Injection)."""
+
+    def evaluate_input(self, text: str) -> GuardrailVerdict:
+        if has_prompt_injection(text):
+            return GuardrailVerdict(
+                allowed=False,
+                sanitized_text="",
+                pii_redacted=False,
+                blocked_reason="prompt_injection_detected",
+                source="local",
+            )
+        sanitized, changed = redact_pii(text)
+        return GuardrailVerdict(
+            allowed=True,
+            sanitized_text=sanitized,
+            pii_redacted=changed,
+            blocked_reason=None,
+            source="local",
+        )
 
 
 class LocalSynthesizer:

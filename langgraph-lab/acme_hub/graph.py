@@ -1,7 +1,7 @@
 """Inbound Adapter LangGraph — Grafo, Especialistas, Checkpointer e HITL.
 
-Desacoplado de provedor via injeção de `SynthesizerPort` e `BaseCheckpointSaver`
-(roda 100% local com LocalSynthesizer/MemorySaver ou na AWS com Bedrock/DynamoDB).
+Desacoplado de provedor via Outbound Ports (`SynthesizerPort`, `GuardrailPort`,
+`HybridRetriever`, `BaseCheckpointSaver`): roda 100% local ou na AWS.
 """
 
 from __future__ import annotations
@@ -15,35 +15,13 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
-from acme_hub.adapters.local import LocalSynthesizer
-from acme_hub.domain import get_ticket_scoped, search_kb_with_prefilter
+from acme_hub.adapters.local import LocalGuardrail, LocalSynthesizer
+from acme_hub.domain import build_retriever, get_ticket_scoped, search_kb_with_prefilter
 from acme_hub.memory import trim_messages_safely
 from acme_hub.models import AgentState, AuthContext, PolicyDecision, RouteName
-from acme_hub.ports import SynthesizerPort
-from acme_hub.security import evaluate_policy, has_prompt_injection, redact_pii
-
-
-def guardrail_input_node(state: AgentState) -> dict[str, Any]:
-    raw_text = str(state["messages"][-1].content)
-    if has_prompt_injection(raw_text):
-        return {
-            "sanitized_input": "",
-            "pii_redacted": False,
-            "blocked_reason": "prompt_injection_detected",
-            "route": "blocked",
-            "audit_trail": [*state.get("audit_trail", []), "guardrail_input:blocked"],
-        }
-
-    sanitized, changed = redact_pii(raw_text)
-    return {
-        "sanitized_input": sanitized,
-        "pii_redacted": changed,
-        "blocked_reason": None,
-        "audit_trail": [
-            *state.get("audit_trail", []),
-            f"guardrail_input:ok(pii_redacted={changed})",
-        ],
-    }
+from acme_hub.ports import GuardrailPort, SynthesizerPort
+from acme_hub.retrieval import HybridRetriever
+from acme_hub.security import evaluate_policy
 
 
 def policy_gate_node(state: AgentState) -> dict[str, Any]:
@@ -192,10 +170,38 @@ def _route_after_router(state: AgentState) -> str:
 def build_orchestrator(
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     synthesizer: SynthesizerPort | None = None,
+    guardrail: GuardrailPort | None = None,
+    retriever: HybridRetriever | None = None,
     max_history_messages: int = 6,
 ):
-    """Monta e compila o grafo injetando adapters de persistência e síntese (Local ou AWS)."""
+    """Monta e compila o grafo injetando adapters (Local ou AWS)."""
     synth: SynthesizerPort = synthesizer or LocalSynthesizer()
+    guard: GuardrailPort = guardrail or LocalGuardrail()
+    ret: HybridRetriever = retriever or build_retriever()
+
+    def guardrail_input_node(state: AgentState) -> dict[str, Any]:
+        raw_text = str(state["messages"][-1].content)
+        verdict = guard.evaluate_input(raw_text)
+        if not verdict.allowed:
+            return {
+                "sanitized_input": "",
+                "pii_redacted": verdict.pii_redacted,
+                "blocked_reason": verdict.blocked_reason or "guardrail_blocked",
+                "route": "blocked",
+                "audit_trail": [
+                    *state.get("audit_trail", []),
+                    f"guardrail({verdict.source}):blocked",
+                ],
+            }
+        return {
+            "sanitized_input": verdict.sanitized_text,
+            "pii_redacted": verdict.pii_redacted,
+            "blocked_reason": None,
+            "audit_trail": [
+                *state.get("audit_trail", []),
+                f"guardrail({verdict.source}):ok(pii_redacted={verdict.pii_redacted})",
+            ],
+        }
 
     def docs_rag_specialist_node(state: AgentState) -> dict[str, Any]:
         auth = AuthContext(**state["auth"])
@@ -207,6 +213,7 @@ def build_orchestrator(
             user_id=auth.user_id,
             allowed_domains=policy.allowed_domains,
             top_k=2,
+            retriever=ret,
         )
         safe_history = trim_messages_safely(
             state["messages"], max_messages=max_history_messages

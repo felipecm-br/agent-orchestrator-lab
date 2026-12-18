@@ -114,6 +114,7 @@ def test_bedrock_synthesizer_and_embedder_contracts():
     )
     assert reply.startswith("[Bedrock Nova]")
     assert fake_bedrock.converse_calls[0]["system"][0]["text"] == STATIC_SYSTEM_PROMPT
+    assert fake_bedrock.converse_calls[0]["system"][1] == {"cachePoint": {"type": "default"}}
 
     embedder = BedrockEmbedder(bedrock_client=fake_bedrock)
     vec = embedder.embed("ERR-104")

@@ -1,7 +1,8 @@
-"""Adapters reais AWS (Amazon Bedrock Converse/Titan v2 + DynamoDB Checkpointer com TTL).
-
-Projetados com injeção de clientes `boto3` para permitir tanto execução real na AWS
-(`ACME_MODE=aws`) quanto testes de contrato 100% determinísticos sem credenciais no CI.
+"""Adapters reais AWS:
+  - BedrockSynthesizer (Converse API + Prompt Caching `cachePoint` explícito)
+  - BedrockEmbedder (Amazon Titan Text Embeddings v2)
+  - BedrockGuardrailAdapter (`apply_guardrail` para Prompt Attack + PII)
+  - DynamoDBCheckpointer (Single-Table + TTL nativo LGPD)
 """
 
 from __future__ import annotations
@@ -25,7 +26,10 @@ from langgraph.checkpoint.base import (
     get_checkpoint_metadata,
 )
 
-# Prefixo estático no topo (Prompt Caching friendly + proteção contra Indirect Prompt Injection)
+from acme_hub.ports import GuardrailVerdict
+from acme_hub.security import redact_pii
+
+# Prefixo estático no topo (Prompt Caching friendly + defesa contra Indirect Prompt Injection)
 STATIC_SYSTEM_PROMPT = (
     "Você é o assistente do Acme Hub (Central SaaS de Helpdesk e Operações). "
     "Responda em português de forma clara, objetiva e baseada exclusivamente nos dados fornecidos. "
@@ -34,17 +38,19 @@ STATIC_SYSTEM_PROMPT = (
 )
 
 
-class BedrockSynthesizer:
-    """Adapter de LLM usando Amazon Bedrock Converse API (ex.: amazon.nova-micro-v1:0)."""
+class BedrockGuardrailAdapter:
+    """Adapter real para Amazon Bedrock Guardrails (`apply_guardrail`)."""
 
     def __init__(
         self,
         *,
-        model_id: str = "amazon.nova-micro-v1:0",
+        guardrail_id: str,
+        guardrail_version: str = "DRAFT",
         region_name: str = "us-east-1",
         bedrock_client: Any | None = None,
     ) -> None:
-        self.model_id = model_id
+        self.guardrail_id = guardrail_id
+        self.guardrail_version = guardrail_version
         self.region_name = region_name
         self._client = bedrock_client
 
@@ -56,11 +62,90 @@ class BedrockSynthesizer:
             self._client = boto3.client("bedrock-runtime", region_name=self.region_name)
         return self._client
 
+    def evaluate_input(self, text: str) -> GuardrailVerdict:
+        # Defesa em profundidade: aplica redação local de CPF/email mesmo antes de chamar Bedrock
+        pre_sanitized, local_pii = redact_pii(text)
+        response = self.client.apply_guardrail(
+            guardrailIdentifier=self.guardrail_id,
+            guardrailVersion=self.guardrail_version,
+            source="INPUT",
+            content=[{"text": {"text": pre_sanitized}}],
+        )
+        action = response.get("action", "NONE")
+        if action == "GUARDRAIL_INTERVENED":
+            # Se o guardrail apenas mascarou/anonimizou PII mas devolveu texto seguro, checa outputs
+            assessments = response.get("assessments", [])
+            blocked_by_attack = any(
+                filt.get("action") == "BLOCKED"
+                for assess in assessments
+                for filt in assess.get("contentPolicy", {}).get("filters", [])
+            )
+            blocked_by_topic = any(
+                topic.get("action") == "BLOCKED"
+                for assess in assessments
+                for topic in assess.get("topicPolicy", {}).get("topics", [])
+            )
+            if blocked_by_attack or blocked_by_topic:
+                return GuardrailVerdict(
+                    allowed=False,
+                    sanitized_text="",
+                    pii_redacted=local_pii,
+                    blocked_reason="bedrock_guardrail_blocked",
+                    source="bedrock_guardrails",
+                )
+            outputs = response.get("outputs", [])
+            masked = outputs[0].get("text", pre_sanitized) if outputs else pre_sanitized
+            return GuardrailVerdict(
+                allowed=True,
+                sanitized_text=masked,
+                pii_redacted=True,
+                blocked_reason=None,
+                source="bedrock_guardrails",
+            )
+
+        return GuardrailVerdict(
+            allowed=True,
+            sanitized_text=pre_sanitized,
+            pii_redacted=local_pii,
+            blocked_reason=None,
+            source="bedrock_guardrails",
+        )
+
+
+class BedrockSynthesizer:
+    """Adapter de LLM usando Amazon Bedrock Converse API com Prompt Caching opcional."""
+
+    def __init__(
+        self,
+        *,
+        model_id: str = "amazon.nova-micro-v1:0",
+        region_name: str = "us-east-1",
+        enable_prompt_cache: bool = True,
+        bedrock_client: Any | None = None,
+    ) -> None:
+        self.model_id = model_id
+        self.region_name = region_name
+        self.enable_prompt_cache = enable_prompt_cache
+        self._client = bedrock_client
+
+    @property
+    def client(self) -> Any:
+        if self._client is None:
+            import boto3
+
+            self._client = boto3.client("bedrock-runtime", region_name=self.region_name)
+        return self._client
+
+    def _build_system_blocks(self) -> list[dict[str, Any]]:
+        blocks: list[dict[str, Any]] = [{"text": STATIC_SYSTEM_PROMPT}]
+        if self.enable_prompt_cache:
+            blocks.append({"cachePoint": {"type": "default"}})
+        return blocks
+
     def _history_to_converse_messages(
         self, history: list[AnyMessage], user_prompt: str
     ) -> list[dict[str, Any]]:
         converted: list[dict[str, Any]] = []
-        # Envia turnos anteriores (sem duplicar a última mensagem humana que vai enriquecida)
         prior = history[:-1] if history and isinstance(history[-1], HumanMessage) else history
         for msg in prior:
             if isinstance(msg, HumanMessage):
@@ -73,7 +158,7 @@ class BedrockSynthesizer:
     def _invoke(self, messages: list[dict[str, Any]]) -> str:
         response = self.client.converse(
             modelId=self.model_id,
-            system=[{"text": STATIC_SYSTEM_PROMPT}],
+            system=self._build_system_blocks(),
             messages=messages,
             inferenceConfig={"temperature": 0.2, "maxTokens": 600},
         )

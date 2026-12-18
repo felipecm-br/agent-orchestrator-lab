@@ -55,11 +55,11 @@ uv run python -m acme_hub.mcp_server
 | :--- | :--- |
 | **Orquestração** | `StateGraph` tipado (`AgentState` + `add_messages`) no case **Acme Hub (SaaS Helpdesk & Operações)** com 3 especialistas (`docs_rag`, `tickets`, `billing_refund`) e `recursion_limit` |
 | **Memória Segura** | Checkpointer isolado por `thread_id` composto (`TENANT#org#USER#id#SESSION#id`) + `trim_messages_safely()` (nunca quebra par `tool_calls`/`ToolMessage`) |
-| **Segurança & OPA** | Input Guardrail (PII redaction + prompt injection) + Policy Gate ABAC *fail-closed* (`member` / `operator` / `admin`) |
-| **RAG Multi-Tenant** | `search_kb_with_prefilter()` aplicando `tenant_id`, `allowed_domains` e `owner_id` **antes** do Top-K (`public_docs`, `ops_playbooks`, `billing_contracts`, `user_notes`) |
+| **RAG Híbrido Multi-Tenant** | `HybridRetriever` (**BM25 + Embeddings + RRF `k=60`**) com **Pre-Filter (`tenant_id`, `allowed_domains`, `owner_id`)** antes do Top-K (`LocalHashEmbedder` ou **Amazon Titan v2**) |
+| **Segurança SOTA** | **Bearer JWT criptográfico (Cognito JWKS RS256 / HS256)** + **Amazon Bedrock Guardrails (`apply_guardrail`)** + Policy Gate *fail-closed* + Prompt Caching (`cachePoint`) |
 | **Ações Críticas (HITL)** | `approve_refund` exige role `admin` + `interrupt()` pausando no Checkpointer + retomada via `Command(resume=...)` com `idempotency_key` |
 | **MCP (Hexagonal)** | `MCPServer` (SDK v2) expondo `search_workspace_kb`, `get_ticket_status`, `@mcp.resource()` e `@mcp.prompt()` sobre a mesma lógica de domínio |
-| **Dual Mode (`local` \| `aws`)** | `ACME_MODE=local` (grátis/CI) e `ACME_MODE=aws` (**Bedrock Nova Micro + Titan v2 + DynamoDBCheckpointer com TTL** + FastAPI SSE + `Dockerfile`) |
+| **Observabilidade, Evals & IaC** | **W3C `traceparent` + `AsyncTelemetryExporter`** (não-bloqueante), **Golden Eval Suite (17 testes `pytest`)**, `Dockerfile` e **Terraform** (DynamoDB PITR/TTL, Guardrail, IAM *least privilege*, AWS Budgets) |
 
 ## Evolução v1 (AWS Serverless)
 

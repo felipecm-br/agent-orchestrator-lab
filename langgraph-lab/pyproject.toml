@@ -1,7 +1,7 @@
 [project]
 name = "agents-poc-langgraph-lab"
-version = "0.2.0"
-description = "Acme Hub — Orquestrador Multiagente Multi-Tenant com LangGraph, Memória Segura, Guardrails, HITL, MCP SDK v2 e Modo AWS (Bedrock + DynamoDB)"
+version = "0.3.0"
+description = "Acme Hub — Orquestrador Multiagente Multi-Tenant (LangGraph, RAG Híbrido, Bedrock Guardrails, JWT, OTel/SSE, MCP SDK v2 e Terraform)"
 requires-python = ">=3.11"
 dependencies = [
     "langgraph>=0.4.0",
@@ -9,6 +9,7 @@ dependencies = [
     "pydantic>=2.7.0",
     "mcp>=1.6.0",
     "boto3>=1.35.0",
+    "pyjwt[crypto]>=2.10.0",
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.32.0",
 ]
